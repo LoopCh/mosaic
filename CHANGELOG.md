@@ -2,6 +2,21 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.12.0 — route preview, rule profiles and native TUN
+
+- **Route preview** evaluates the current draft using the same rule order as live routing.
+  Check a domain or IP, port and optional application before applying.
+- **Rule profiles** copy and load rules and the final target as JSON. Profiles carry node references,
+  and the editor flags missing nodes so they can be reassigned before applying.
+- **Native Rust TUN** is used on Windows, Linux and Android. Existing TUN settings migrate automatically.
+  Xray and sing-box continue to serve as node engines.
+- **VPN protection** checks desktop IPv4/IPv6 routes and system DNS during connection. Linux native TUN
+  keeps IPv4/IPv6 fallback routes for the kill switch if the interface is lost.
+- **Proxy and update fixes** close client connections on disconnect, require a password for LAN sharing,
+  and preserve untouched engine files if an update fails partway.
+- **Installation** requires a matching system TUN helper on Linux and a Program Files installation for
+  elevated TUN on Windows. See [Building Mosaic](docs/BUILDING.md#tun-permissions).
+
 ## 0.11.5 — routes on Home, watching the nodes rules use
 
 - **Routes on Home**: when rules send traffic to more than one node, Home lists them — the active node and every

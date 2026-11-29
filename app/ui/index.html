@@ -173,6 +173,18 @@
         </div>
         <div id="route-preview-result" class="route-preview-result" role="status" aria-live="polite"></div>
       </form>
+      <details class="card rule-profile">
+        <summary data-i18n="ruleProfile.title"></summary>
+        <p class="muted small" data-i18n="ruleProfile.hint"></p>
+        <label class="small" for="rule-profile-json" data-i18n="ruleProfile.json"></label>
+        <textarea id="rule-profile-json" rows="5" spellcheck="false" autocapitalize="off"></textarea>
+        <div class="row">
+          <button class="btn" type="button" id="rule-profile-copy" data-i18n="ruleProfile.copy"></button>
+          <button class="btn" type="button" id="rule-profile-load" data-i18n="ruleProfile.load"></button>
+        </div>
+        <div class="small rule-profile-status" id="rule-profile-status" role="status"></div>
+      </details>
+      <div class="small rules-target-warning hidden" id="rules-target-warning" role="status"></div>
       <div class="card country hidden" id="country-panel">
         <span data-i18n="rules.countryLabel"></span>
         <select id="country-select"></select>

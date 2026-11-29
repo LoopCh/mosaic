@@ -1118,8 +1118,94 @@ const CC_TLD = { GB: 'uk' };
 function targetOptions(cur) {
   const base = [['proxy', t('target.proxy')], ['direct', t('target.direct')], ['block', t('target.block')]];
   const nodes = snap.nodes.map((n) => [`node:${n.id}`, t('target.node', n.name + (n.effective ? ' · ' + engineName(n.effective) : ''))]);
-  return [...base, ...nodes].map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  const options = [...base, ...nodes];
+  if (cur && !options.some(([value]) => value === cur)) {
+    options.push([cur, t('ruleProfile.unknownTarget', cur)]);
+  }
+  return options.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
 }
+
+const PROFILE_FORMAT = 'mosaic-routing';
+const PROFILE_VERSION = 1;
+
+function isRoutingTarget(target) {
+  return ['proxy', 'direct', 'block'].includes(target)
+    || (typeof target === 'string' && target.startsWith('node:') && /^\S+$/.test(target.slice(5)));
+}
+
+function decodeRoutingProfile(text) {
+  let profile;
+  try {
+    profile = JSON.parse(text);
+  } catch {
+    throw new Error(t('ruleProfile.invalidJson'));
+  }
+  if (profile?.format !== PROFILE_FORMAT) throw new Error(t('ruleProfile.invalidFormat'));
+  if (profile.version !== PROFILE_VERSION) throw new Error(t('ruleProfile.invalidVersion'));
+  if (!Array.isArray(profile.rules) || !isRoutingTarget(profile.final_target)) {
+    throw new Error(t('ruleProfile.invalidSettings'));
+  }
+  const rules = profile.rules.map((rule, index) => {
+    if (!rule || !KINDS.includes(rule.kind) || typeof rule.value !== 'string'
+        || !rule.value.trim() || !isRoutingTarget(rule.target) || typeof rule.enabled !== 'boolean') {
+      throw new Error(t('ruleProfile.invalidRule', index + 1));
+    }
+    const { kind, value, target, enabled } = rule;
+    return { kind, value: value.trim(), target, enabled };
+  });
+  return { rules, final: profile.final_target };
+}
+
+function rulesToApply() {
+  return rulesDraft.rules.map(({ kind, value, target, enabled }) =>
+    ({ kind, value: value.trim(), target, enabled })).filter(rule => rule.value);
+}
+
+function updateMissingRuleTargets() {
+  const knownTargets = new Set(snap.nodes.map(node => 'node:' + node.id));
+  const targets = [rulesDraft.final, ...rulesDraft.rules.filter(rule => rule.enabled && rule.value.trim()).map(rule => rule.target)];
+  const missing = new Set(targets.filter(target => target.startsWith('node:') && !knownTargets.has(target)));
+  const warning = $('#rules-target-warning');
+  warning.textContent = missing.size ? t('ruleProfile.missing', missing.size) : '';
+  warning.classList.toggle('hidden', !missing.size);
+}
+
+function setProfileStatus(message, error = false) {
+  const status = $('#rule-profile-status');
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+
+$('#rule-profile-json').addEventListener('input', () => setProfileStatus(''));
+$('#rule-profile-copy').addEventListener('click', async () => {
+  if (!rulesDraft) return;
+  const text = JSON.stringify({
+    format: PROFILE_FORMAT,
+    version: PROFILE_VERSION,
+    rules: rulesToApply(),
+    final_target: rulesDraft.final,
+  }, null, 2);
+  const field = $('#rule-profile-json');
+  field.value = text;
+  const copied = await copyText(text, null);
+  if (!copied) {
+    field.focus();
+    field.select();
+  }
+  setProfileStatus(t(copied ? 'ruleProfile.copied' : 'ruleProfile.selectCopy'));
+});
+
+$('#rule-profile-load').addEventListener('click', () => {
+  if (!snap) return;
+  try {
+    const draft = decodeRoutingProfile($('#rule-profile-json').value);
+    rulesDraft = draft;
+    renderRules();
+    setProfileStatus(t('ruleProfile.loaded', draft.rules.length));
+  } catch (error) {
+    setProfileStatus(error.message, true);
+  }
+});
 
 let previewRevision = 0;
 function clearRoutePreview() {
@@ -1192,14 +1278,15 @@ function renderRules() {
   $$('#rules .rule').forEach((row) => {
     const i = +row.dataset.i;
     const r = rulesDraft.rules[i];
-    $('.r-on', row).onchange = (e) => { r.enabled = e.target.checked; row.classList.toggle('off', !r.enabled); };
+    $('.r-on', row).onchange = (e) => { r.enabled = e.target.checked; row.classList.toggle('off', !r.enabled); updateMissingRuleTargets(); };
     $('.r-kind', row).onchange = (e) => { r.kind = e.target.value; renderRules(); };
-    $('.r-val', row).oninput = (e) => { r.value = e.target.value; };
-    $('.r-target', row).onchange = (e) => { r.target = e.target.value; };
+    $('.r-val', row).oninput = (e) => { r.value = e.target.value; updateMissingRuleTargets(); };
+    $('.r-target', row).onchange = (e) => { r.target = e.target.value; updateMissingRuleTargets(); };
     $('.r-up', row).onclick = () => { if (i > 0) { rulesDraft.rules.splice(i - 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); } };
     $('.r-down', row).onclick = () => { if (i < rulesDraft.rules.length - 1) { rulesDraft.rules.splice(i + 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); } };
     $('.r-del', row).onclick = () => { rulesDraft.rules.splice(i, 1); renderRules(); };
   });
+  updateMissingRuleTargets();
   $('#geo-status').textContent = t('geo.status', snap.geoip_file ? '✓' : t('geo.missing'), snap.geosite_file ? '✓' : t('geo.missing'));
   fillCountries();
 }
@@ -1215,7 +1302,7 @@ function fillCountries() {
   sel.innerHTML = items.map(([c, n]) => `<option value="${c}" ${c === region ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('');
 }
 
-$('#final-target').addEventListener('change', (e) => { rulesDraft.final = e.target.value; });
+$('#final-target').addEventListener('change', (e) => { rulesDraft.final = e.target.value; updateMissingRuleTargets(); });
 $('#rule-add').addEventListener('click', () => { rulesDraft.rules.push({ kind: 'domain_suffix', value: '', target: 'proxy', enabled: true }); renderRules(); $$('#rules .r-val').at(-1).focus(); });
 $('#preset-country').addEventListener('click', () => $('#country-panel').classList.toggle('hidden'));
 $('#country-add').addEventListener('click', () => {
@@ -1245,7 +1332,7 @@ $$('[data-preset]').forEach((b) => b.addEventListener('click', () => {
   renderRules();
 }));
 $('#rules-save').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
-  const rules = rulesDraft.rules.map((r) => ({ ...r, value: r.value.trim() })).filter((r) => r.value);
+  const rules = rulesToApply();
   await invoke('set_rules', { rules, finalTarget: rulesDraft.final });
   snap = await invoke('snapshot');
   rulesDraft = null; renderRules();
@@ -1795,7 +1882,9 @@ async function copyText(text, okMsg) {
     const ta = document.createElement('textarea');
     ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select();
-    ok = document.execCommand('copy'); ta.remove();
+    try { ok = document.execCommand('copy'); }
+    catch { ok = false; }
+    finally { ta.remove(); }
   }
   if (okMsg) toast(ok ? okMsg : t('logs.copyFail'), ok ? 'ok' : 'error', 2500);
   return ok;

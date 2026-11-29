@@ -129,6 +129,7 @@ clipboard or a QR code, a Quick Settings tile, connect on boot and the system's 
 - **WebRTC leak protection** — STUN requests always go through the node, even for sites with a *Direct* rule.
 - **Native Rust TUN** on Windows, Linux and Android. Xray and sing-box remain available as node engines.
 - **Route preview** checks draft rules for a destination, port and optional application without opening a connection.
+- **Rule profiles** transfer draft rules and the final target as JSON. Missing nodes can be reassigned before applying.
 - **Subscriptions** refresh on a schedule; titles, traffic and expiry come from the provider's headers.
 - **Engine updates** from GitHub with SHA-256 verification and automatic rollback.
 - **Tray** with node switching; the icon is grey when off, amber when the server does not answer, colourful when connected.

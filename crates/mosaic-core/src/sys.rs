@@ -85,10 +85,131 @@ pub fn is_admin() -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn trusted_install_dir() -> Result<std::path::PathBuf, String> {
+    win::trusted_install_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn protected_run_dir() -> Result<std::path::PathBuf, String> {
+    win::protected_run_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn system_command(name: &str) -> std::path::PathBuf {
+    win::system_command(name)
+}
+
+#[cfg(windows)]
+pub(crate) fn powershell() -> std::process::Command {
+    let path = system_command("powershell");
+    let mut command = std::process::Command::new(&path);
+    if let Some(dir) = path.parent() {
+        command.current_dir(dir).env("PSModulePath", dir.join("Modules"));
+    }
+    command
+}
+
+#[cfg(windows)]
 mod win {
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, out: *mut *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut c_void);
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        len: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
+        fn LocalFree(value: *mut c_void) -> *mut c_void;
+        fn GetSystemDirectoryW(out: *mut u16, len: u32) -> u32;
+    }
+
+    pub(super) fn trusted_install_dir() -> Result<PathBuf, String> {
+        const PROGRAM_FILES: Guid = Guid(0x905e63b6, 0xc1bf, 0x494e, [0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a]);
+        let mut raw = std::ptr::null_mut();
+        if unsafe { SHGetKnownFolderPath(&PROGRAM_FILES, 0, std::ptr::null_mut(), &mut raw) } < 0 || raw.is_null() {
+            return Err("Could not locate Program Files".into());
+        }
+        let path = unsafe {
+            let len = (0..).take_while(|i| *raw.add(*i) != 0).count();
+            let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len));
+            CoTaskMemFree(raw.cast());
+            path
+        };
+        let expected = PathBuf::from(path).join("Mosaic");
+        let root = expected.parent().ok_or("Program Files has no parent")?.canonicalize().map_err(|e| e.to_string())?;
+        let expected = expected.canonicalize().map_err(|_| "Install Mosaic in Program Files to run it as administrator")?;
+        let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
+        if expected.parent() != Some(root.as_path()) || expected.file_name() != Some(std::ffi::OsStr::new("Mosaic"))
+            || exe.parent() != Some(expected.as_path()) {
+            return Err("Install Mosaic in Program Files to run it as administrator".into());
+        }
+        Ok(expected)
+    }
+
+    pub(super) fn protected_run_dir() -> Result<PathBuf, String> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let path = trusted_install_dir()?.join("private-run");
+        // Inherit this ACL onto engine configs. Standard users cannot read or replace them.
+        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let attributes = SecurityAttributes { len: std::mem::size_of::<SecurityAttributes>() as u32, descriptor, inherit: 0 };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+        let error = std::io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        if created == 0 && error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("Cannot create the private Mosaic runtime directory: {error}"));
+        }
+        if path.canonicalize().map_err(|e| e.to_string())? != path || !path.is_dir() {
+            return Err("Invalid private Mosaic runtime directory".into());
+        }
+        Ok(path)
+    }
+
+    pub(super) fn system_command(name: &str) -> PathBuf {
+        let mut buf = vec![0u16; 32768];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return PathBuf::new();
+        }
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        if name == "powershell" {
+            dir.join(Path::new(r"WindowsPowerShell1.0\powershell.exe"))
+        } else {
+            dir.join(format!("{name}.exe"))
+        }
+    }
 
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     const BYPASS: &str = "localhost;127.*;10.*;192.168.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;<local>";
@@ -114,7 +235,7 @@ mod win {
     const TASK: &str = "Mosaic";
 
     fn run_quiet(cmd: &str, args: &[&str]) -> Result<(), String> {
-        let out = Command::new(cmd)
+        let out = Command::new(system_command(cmd))
             .args(args)
             .creation_flags(0x0800_0000)
             .output()
@@ -128,6 +249,9 @@ mod win {
     }
 
     pub fn set_autostart(enable: bool, exe: &std::path::Path, elevated: bool) -> Result<(), String> {
+        if enable && elevated {
+            trusted_install_dir()?;
+        }
         let _ = run_quiet("reg", &["delete", RUN_KEY, "/v", TASK, "/f"]);
         let removed_task = run_quiet("schtasks", &["/Delete", "/TN", TASK, "/F"]);
         if !enable {
@@ -160,7 +284,7 @@ mod win {
     }
 
     fn reg(args: &[&str]) -> Result<(), String> {
-        let out = Command::new("reg")
+        let out = Command::new(system_command("reg"))
             .args(args)
             .creation_flags(0x0800_0000)
             .output()

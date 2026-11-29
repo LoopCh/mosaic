@@ -238,6 +238,7 @@ struct Session {
     front: Option<EngineProcess>,
     /// Per-app rules the running adapter was built with (rebuild only when they change).
     front_apps: Vec<(Vec<String>, singbox::FrontTarget)>,
+    dns_verified: bool,
     #[cfg(feature = "native-tun")]
     native: Option<crate::tun_native::NativeTun>,
     upstreams: HashMap<String, Upstream>,
@@ -262,15 +263,15 @@ struct Session {
 }
 
 impl Session {
-    fn dns_protected(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.dns_guard.is_some()
+    fn tun_failure(&mut self) -> Option<String> {
+        if let Some(status) = self.front.as_mut().and_then(EngineProcess::exited) {
+            return Some(format!("TUN adapter exited ({status})"));
         }
-        #[cfg(not(windows))]
-        {
-            false
+        #[cfg(feature = "native-tun")]
+        if self.native.as_ref().is_some_and(|t| !t.is_running()) {
+            return Some("Native TUN stopped".into());
         }
+        None
     }
 
     fn tun_up(&self) -> bool {
@@ -292,6 +293,7 @@ struct Inner {
 
 pub struct Controller {
     inner: Mutex<Inner>,
+    engine_update: Mutex<()>,
     pub stats: Arc<Stats>,
     pub logs: Arc<LogBuf>,
     /// Mirrors `settings.close_to_tray` for the window event handler.
@@ -343,23 +345,21 @@ fn kill_switch_startup_report(armed: bool) -> Vec<String> {
     match (armed, c.iface) {
         (true, true) => {
             out.push("[killswitch] the last session did not end normally (Mosaic was closed or killed while connected): \
-                      traffic stays blocked until you connect or press “Unblock”"
+                      default-route traffic stays blocked until you connect or press “Unblock”"
                 .to_string());
             out.push(format!("[killswitch] state: {}", c.summary()));
-            if c.leak().is_some() {
+            if !crate::linux_tun::guard_routes().is_complete() {
                 out.push("[killswitch] WARNING: the blocking routes are not complete — traffic is NOT fully blocked".into());
                 out.extend(crate::linux_tun::ip_snapshot().into_iter().map(|l| format!("[killswitch] {l}")));
             }
         }
         (true, false) => out.push(
-            "[killswitch] WARNING: the kill switch was on, but its interface is gone (the computer restarted, or another program \
-             removed it) — traffic is NOT blocked now"
-                .into(),
+            "[killswitch] Mosaic's interface is gone. Fallback routes remain; press “Unblock” to remove them".into(),
         ),
         (false, true) => {
             out.push(format!("[tun] an interface 'Mosaic' is left from a session that was killed ({}) — removing it", c.summary()));
-            let res = crate::linux_tun::helper_binary(&engines::bundled_copy_dir()).and_then(|exe| {
-                let o = std::process::Command::new(&exe).arg("clean").output().map_err(|e| e.to_string())?;
+            let res = crate::linux_tun::helper_binary().and_then(|exe| {
+                let o = std::process::Command::new(&exe).arg(crate::linux_tun::CLEAN_ARG).output().map_err(|e| e.to_string())?;
                 if o.status.success() {
                     Ok(())
                 } else {
@@ -374,6 +374,40 @@ fn kill_switch_startup_report(armed: bool) -> Vec<String> {
         (false, false) => {}
     }
     out
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn check_public_routes() -> Result<(), String> {
+    // Sample each half independently. Route lookup includes policy routing and existing VPNs.
+    for address in ["93.184.215.14", "203.0.113.253", "2001:db8::99", "9000::1"] {
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            let ip = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"].into_iter()
+                .find(|p| std::path::Path::new(p).is_file()).ok_or("iproute2 is required to verify TUN routes")?;
+            let mut command = tokio::process::Command::new(ip);
+            command.args(["route", "get", address]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::from(sys::powershell());
+            let query = format!("Find-NetRoute -RemoteIPAddress '{address}' -ErrorAction Stop | Where-Object DestinationPrefix | Select-Object -First 1 -ExpandProperty InterfaceAlias");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", &query]);
+            command
+        };
+        let output = tokio::time::timeout(Duration::from_secs(6), command.kill_on_drop(true).output())
+            .await.map_err(|_| format!("Timed out checking the route to {address}"))?
+            .map_err(|e| format!("Cannot check the route to {address}: {e}"))?;
+        let result = String::from_utf8_lossy(&output.stdout);
+        #[cfg(target_os = "linux")]
+        let captured = result.split_whitespace().skip_while(|field| *field != "dev").nth(1) == Some("Mosaic");
+        #[cfg(windows)]
+        let captured = result.trim().eq_ignore_ascii_case("Mosaic");
+        if !output.status.success() || !captured {
+            return Err(format!("TUN does not capture the route to {address}"));
+        }
+    }
+    Ok(())
 }
 
 /// The latency test / health check can open http:// and https:// URLs.
@@ -447,7 +481,7 @@ fn server_domains(nodes: &[Node]) -> Vec<String> {
 #[cfg(windows)]
 fn nrpt_override() -> Option<String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell")
+    let out = crate::sys::powershell()
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -565,11 +599,22 @@ impl Controller {
     pub fn load() -> Self {
         let fd_limit = crate::util::raise_fd_limit();
         let dir = store::data_dir();
-        let _ = std::fs::create_dir_all(dir.join("run"));
+        let permissions = store::protect_data(&dir);
+        #[cfg(not(target_os = "linux"))]
         let kill_armed = dir.join(KILL_FLAG).exists();
+        #[cfg(target_os = "linux")]
+        let kill_armed = crate::linux_tun::guard_routes().any()
+            || (dir.join(KILL_FLAG).exists() && std::path::Path::new("/sys/class/net/Mosaic").exists());
         let mut state = store::load_state(&dir);
+        let disabled_legacy_lan = state.settings.allow_lan && !hub::valid_lan_password(&state.settings.lan_password);
+        if disabled_legacy_lan {
+            state.settings.allow_lan = false;
+        }
         let logs = Arc::new(LogBuf::new(5000));
         logs.set_file(&dir.join("logs"));
+        if let Err(e) = permissions {
+            logs.error(format!("[app] could not secure the data directory: {e}"));
+        }
         logs.push(format!(
             "[app] Mosaic {} started · {} · data {}",
             env!("CARGO_PKG_VERSION"),
@@ -584,6 +629,9 @@ impl Controller {
                 logs.error(format!("[panic] {info}"));
                 prev(info);
             }));
+        }
+        if disabled_legacy_lan {
+            logs.warn("[hub] LAN access disabled: configure a proxy password to enable it again");
         }
         if state.proxy_dirty {
             match sys::unset_system_proxy() {
@@ -630,6 +678,7 @@ impl Controller {
         }
         Self {
             inner: Mutex::new(Inner { state, session: None, latency: HashMap::new() }),
+            engine_update: Mutex::new(()),
             stats,
             logs,
             close_to_tray,
@@ -643,8 +692,7 @@ impl Controller {
 
             kill_armed: AtomicBool::new(kill_armed),
             dir,
-            // "TUN is possible": Android asks for the VPN permission, Linux grants a capability
-            // to sing-box (one password prompt) — neither needs Mosaic itself to run as root.
+            // Android and Linux grant the network permissions outside the desktop process.
             admin: sys::is_admin() || cfg!(any(target_os = "android", target_os = "linux")),
         }
     }
@@ -717,10 +765,11 @@ impl Controller {
 
     fn write_config(&self, name: &str, cfg: &Value) -> Result<PathBuf, String> {
         let dir = self.dir.join("run");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let dir = if sys::is_admin() { sys::protected_run_dir()? } else { dir };
         let path = dir.join(format!("{name}.json"));
         let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
-        std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        store::write_private(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         Ok(path)
     }
 
@@ -755,7 +804,8 @@ impl Controller {
     // ------------------------------------------------------------ queries
 
     pub async fn snapshot(&self) -> Snapshot {
-        let g = self.inner.lock().await;
+        let mut g = self.inner.lock().await;
+        self.check_session(&mut g).await;
         let st = &g.state;
         let nodes = st
             .nodes
@@ -785,7 +835,7 @@ impl Controller {
             lan: s.map_or(false, |s| s.lan),
             system_proxy: s.map_or(false, |s| s.system_proxy),
             tun: s.map_or(false, |s| s.tun_up()),
-            dns_protected: s.map_or(false, |s| s.dns_protected()),
+            dns_protected: s.is_some_and(|s| s.dns_verified),
             kill_switch: match (self.kill_armed.load(Relaxed), s.is_some()) {
                 (false, _) => "off",
                 (true, true) => "armed",
@@ -1232,34 +1282,21 @@ impl Controller {
             None => Vec::new(),
         };
         if !not_running.is_empty() {
-            drop(g);
             self.logs.push(format!("[hub] rules use {} added after connecting — reconnecting to start it", not_running.join(", ")));
-            self.drop_session().await;
-            return self.connect().await;
+            self.drop_session_locked(&mut g).await;
+            return self.connect_locked(&mut g).await;
         }
         let geo = if g.session.is_some() { Some(self.load_geo(&g.state.rules)) } else { None };
         let inner = &mut *g;
         if let (Some(s), Some(geo)) = (inner.session.as_mut(), geo) {
             s.geo = geo;
             s.hub.update(routing_for(&inner.state, s));
-            self.logs.push("[hub] rules applied");
-            // The sing-box adapter carries the per-app rules. Everything else lives in the hub and
-            // was just swapped in without dropping connections; the adapter (and with it the
-            // whole tunnel) is restarted only when the per-app rules themselves changed.
-            let apps = app_rules(&inner.state, s);
-            if s.front.is_some() && apps != s.front_apps {
-                if let (Some(old), Some(dp)) = (s.front.take(), s.direct_port) {
-                    self.logs.push("[hub] rules by application changed — restarting the TUN adapter");
-                    old.stop().await;
-                    match self.start_front(s.hub.port, dp, &s.server_domains, &s.server_ips, &inner.state.settings, &apps).await {
-                        Ok(p) => {
-                            s.front = Some(p);
-                            s.front_apps = apps;
-                        }
-                        Err(e) => self.logs.push(format!("[hub] TUN adapter restart failed: {e}")),
-                    }
-                }
+            if s.front.is_some() && app_rules(&inner.state, s) != s.front_apps {
+                self.logs.push("[hub] rules by application changed — reconnecting the TUN adapter");
+                self.drop_session_locked(inner).await;
+                return self.connect_locked(inner).await;
             }
+            self.logs.push("[hub] rules applied");
         }
         Ok(())
     }
@@ -1293,6 +1330,10 @@ impl Controller {
 
     /// Download the new installer (checksum verified); the UI then runs it.
     pub async fn download_app_update(&self) -> Result<PathBuf, String> {
+        #[cfg(windows)]
+        if sys::is_admin() {
+            return Err("Close the administrator session and update Mosaic from an ordinary session".into());
+        }
         let dir = std::env::temp_dir().join("mosaic-update");
         let p = updates::download_app_installer(&dir).await?;
         self.logs.push(format!("[update] installer downloaded: {}", p.display()));
@@ -1347,11 +1388,18 @@ impl Controller {
     /// in → checked with your nodes (and reconnected if you were connected).
     /// Any failure restores the previous version.
     pub async fn update_engine(&self, kind: EngineKind) -> Result<String, String> {
+        #[cfg(windows)]
+        if sys::is_admin() {
+            return Err("Close the administrator session and update Mosaic from an ordinary session".into());
+        }
         if !engines::UPDATABLE {
             return Err("engines are updated together with the app on this platform".into());
         }
+        let _update = self.engine_update.lock().await;
         let staging = self.dir.join("engines.staging").join(kind.slug());
-        let backup = self.dir.join("engines.bak").join(kind.slug());
+        let backup_root = self.dir.join("engines.bak");
+        std::fs::create_dir_all(&backup_root).map_err(|e| e.to_string())?;
+        let backup = backup_root.join(format!("{}-{}-{}", kind.slug(), std::process::id(), now_ms()));
         let target = engines::updated_dir();
         self.logs.push(format!("[update] downloading the latest {}…", kind.label()));
         let (tag, files) = updates::stage_engine(kind, &staging).await?;
@@ -1362,25 +1410,26 @@ impl Controller {
         if was_connected {
             self.drop_session().await;
         }
-        if let Err(e) = updates::swap_in(&files, &staging, &target, &backup) {
-            updates::roll_back(&files, &target, &backup);
-            if was_connected {
-                let _ = self.connect().await;
+        let swap = match updates::EngineSwap::install(&files, &staging, &target, &backup) {
+            Ok(swap) => swap,
+            Err(e) => {
+                if was_connected {
+                    self.connect().await.map_err(|reconnect| format!("{e}; reconnect failed: {reconnect}"))?;
+                }
+                return Err(format!("could not replace files: {e}"));
             }
-            return Err(format!("could not replace files: {e}"));
-        }
+        };
         let check = if was_connected { self.connect().await } else { self.validate_engine(kind).await };
         if let Err(e) = check {
             self.logs.push(format!("[update] {} {tag} failed ({e}) — restoring the previous version", kind.label()));
+            swap.rollback().map_err(|undo| format!("{e}; rollback failed: {undo}. Backup: {}", backup.display()))?;
+            let _ = std::fs::remove_dir(&backup);
             if was_connected {
-                self.drop_session().await;
-            }
-            updates::roll_back(&files, &target, &backup);
-            if was_connected {
-                let _ = self.connect().await;
+                self.connect().await.map_err(|reconnect| format!("{e}; the previous version was restored, but reconnect failed: {reconnect}"))?;
             }
             return Err(format!("{} {tag} did not work with your nodes; the previous version was restored. {e}", kind.label()));
         }
+        let _ = std::fs::remove_dir_all(&backup);
         let _ = std::fs::remove_dir_all(&staging);
         self.logs.push(format!("[update] {} updated to {tag}", kind.label()));
         Ok(tag)
@@ -1391,6 +1440,7 @@ impl Controller {
         if !engines::UPDATABLE {
             return Ok(());
         }
+        let _update = self.engine_update.lock().await;
         let was_connected = self.is_connected().await;
         if was_connected {
             self.drop_session().await;
@@ -1419,7 +1469,11 @@ impl Controller {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             tick += 1;
-            let settings = self.settings().await;
+            let settings = {
+                let mut g = self.inner.lock().await;
+                self.check_session(&mut g).await;
+                g.state.settings.clone()
+            };
 
             // Subscriptions: check every 10 minutes (and 10 s after start).
             if settings.sub_update_hours > 0 && (tick == 1 || tick % 60 == 0) {
@@ -1721,6 +1775,9 @@ impl Controller {
     }
 
     pub async fn set_settings(&self, mut new: Settings) -> Result<(), String> {
+        if new.allow_lan && !hub::valid_lan_password(&new.lan_password) {
+            return Err("LAN proxy access requires a password of 12–255 printable ASCII characters".into());
+        }
         if new.listen_port < 1024 {
             new.listen_port = 7890;
         }
@@ -1748,7 +1805,11 @@ impl Controller {
                 let changed: Vec<String> = b
                     .iter()
                     .filter(|(k, v)| a.get(*k) != Some(*v))
-                    .map(|(k, v)| if k == "apps" { format!("{k} → {} apps", v.as_array().map_or(0, |x| x.len())) } else { format!("{k}: {} → {v}", a.get(k).cloned().unwrap_or(Value::Null)) })
+                    .map(|(k, v)| match k.as_str() {
+                        "apps" => format!("{k} → {} apps", v.as_array().map_or(0, |x| x.len())),
+                        "lan_password" => "LAN proxy password changed".into(),
+                        _ => format!("{k}: {} → {v}", a.get(k).cloned().unwrap_or(Value::Null)),
+                    })
                     .collect();
                 if !changed.is_empty() {
                     self.logs.push(format!("[settings] {}", changed.join(", ")));
@@ -1768,6 +1829,7 @@ impl Controller {
                     || old.direct_dns != new.direct_dns
                     || old.dns_leak_protection != new.dns_leak_protection
                     || old.allow_lan != new.allow_lan
+                    || (new.allow_lan && old.lan_password != new.lan_password)
                     || old.kill_switch != new.kill_switch
                     || (new.mode == Mode::Tun && old.remote_dns != new.remote_dns && new.tun_stack == TunStack::Singbox))
         };
@@ -1849,12 +1911,10 @@ impl Controller {
         settings: &Settings,
         apps: &[(Vec<String>, singbox::FrontTarget)],
     ) -> Result<EngineProcess, String> {
-        let engine = engines::find(EngineKind::Singbox).ok_or("TUN mode needs sing-box in the engines folder")?;
-        // Linux: the adapter runs from its own copy that carries the TUN capability.
         #[cfg(target_os = "linux")]
-        let exe = crate::linux::tun_binary(&engine, &engines::bundled_copy_dir())?;
+        let exe = crate::linux::tun_binary()?;
         #[cfg(not(target_os = "linux"))]
-        let exe = engine;
+        let exe = engines::find(EngineKind::Singbox).ok_or("TUN mode needs sing-box in the engines folder")?;
         let mut procs: Vec<String> = vec![EngineKind::Xray.exe_name().into(), EngineKind::Singbox.exe_name().into()];
         if let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())) {
             procs.push(name);
@@ -1862,24 +1922,11 @@ impl Controller {
         let dns = if settings.direct_dns.trim().is_empty() { "8.8.8.8" } else { settings.direct_dns.trim() };
         let dns = dns.split(':').next().unwrap_or("8.8.8.8");
         let remote = resolver::parse_dns_server(&settings.remote_dns, "1.1.1.1:53");
-        // With IPv6 turned off in the system, sing-box cannot give the interface its IPv6
-        // address ("set ipv6 address: Element not found") and exits: retry IPv4-only.
-        for ipv6 in [true, false] {
-            let cfg = singbox::compile_tun(hub_port, direct_port, &procs, domains, server_ips, dns, &remote.ip().to_string(), settings.block_quic, apps, ipv6);
-            let path = self.write_config("tun", &cfg)?;
-            match self.try_front(&exe, &path, direct_port).await {
-                Ok(p) => {
-                    let v = if ipv6 { "" } else { ", IPv4 only" };
-                    self.logs.push(format!("[hub] TUN interface 'Mosaic' is up (sing-box adapter{v})"));
-                    return Ok(p);
-                }
-                Err(e) if ipv6 && e.to_ascii_lowercase().contains("ipv6") => {
-                    self.logs.push("[hub] IPv6 is not available on this system — starting the TUN adapter with IPv4 only");
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err("TUN adapter failed to start".into())
+        let cfg = singbox::compile_tun(hub_port, direct_port, &procs, domains, server_ips, dns, &remote.ip().to_string(), settings.block_quic, apps, true);
+        let path = self.write_config("tun", &cfg)?;
+        let process = self.try_front(&exe, &path, direct_port).await?;
+        self.logs.push("[hub] TUN interface 'Mosaic' is up (sing-box adapter)");
+        Ok(process)
     }
 
     async fn try_front(&self, exe: &std::path::Path, path: &std::path::Path, direct_port: u16) -> Result<EngineProcess, String> {
@@ -2011,9 +2058,18 @@ impl Controller {
     }
 
     async fn connect_inner(&self) -> Result<(), String> {
+        let mut g = self.inner.lock().await;
+        self.connect_locked(&mut g).await
+    }
+
+    async fn connect_locked(&self, g: &mut Inner) -> Result<(), String> {
         let _done = ProgressDone(self);
         self.step("prepare", None);
-        let mut g = self.inner.lock().await;
+        #[cfg(windows)]
+        if sys::is_admin() {
+            sys::trusted_install_dir()?;
+        }
+        self.check_session(g).await;
         if g.session.is_some() {
             return Ok(());
         }
@@ -2042,16 +2098,18 @@ impl Controller {
             ));
         }
         #[cfg(target_os = "linux")]
+        if sys::is_admin() {
+            return Err("Run Mosaic as a regular user on Linux and grant network privileges only to the installed TUN helper".into());
+        }
+        #[cfg(target_os = "linux")]
         if tun {
-            // Linux, both stacks: the program that creates the interface gets a file capability
-            // (one password prompt) — the sing-box adapter copy, or Mosaic's own TUN helper.
+            // Check administrator-installed executables before changing routes.
             let exe = if settings.tun_stack == TunStack::Native {
-                crate::linux_tun::helper_binary(&engines::bundled_copy_dir())?
+                crate::linux_tun::helper_binary()?
             } else {
-                let engine = engines::find(EngineKind::Singbox).ok_or("TUN mode needs sing-box in the engines folder")?;
-                crate::linux::tun_binary(&engine, &engines::bundled_copy_dir())?
+                crate::linux::tun_binary()?
             };
-            if !sys::is_admin() && !crate::linux::tun_ready(&exe) {
+            if !sys::is_admin() && !crate::linux::has_caps(&exe) {
                 self.logs.push("[hub] asking for permission to create the TUN interface (one-time)…");
                 tokio::task::spawn_blocking(move || crate::linux::grant_tun(&exe))
                     .await
@@ -2099,9 +2157,9 @@ impl Controller {
         // killed) is taken over only by Mosaic's own TUN; anything else must remove it first,
         // or it keeps swallowing traffic that should go direct.
         #[cfg(target_os = "linux")]
-        if !(tun && settings.tun_stack == TunStack::Native) && std::path::Path::new("/sys/class/net/Mosaic").exists() {
+        if !(tun && settings.tun_stack == TunStack::Native) && self.kill_armed.load(Relaxed) {
             self.logs.push("[killswitch] removing the blocking 'Mosaic' interface left from an earlier session (this connection does not use Mosaic's TUN stack)");
-            self.release_kill_switch_os();
+            self.release_kill_switch_os()?;
         }
         // Linux, kill switch in force: the old interface still takes all traffic, so Mosaic's
         // own lookups and connections must go around it from the start.
@@ -2121,6 +2179,12 @@ impl Controller {
         server_ips.push(resolver::parse_dns_server(&settings.direct_dns, "8.8.8.8:53").ip());
         server_ips.sort();
         server_ips.dedup();
+        #[cfg(target_os = "linux")]
+        if tun && self.kill_armed.load(Relaxed) {
+            let dns = resolver::parse_dns_server(&settings.direct_dns, "8.8.8.8:53").ip();
+            let bypass: Vec<_> = server_ips.iter().copied().filter(|ip| *ip != dns).collect();
+            crate::linux_tun::prepare_bypass(&bypass).await?;
+        }
         self.step("engines", None);
         let (engine_procs, upstreams) = self.start_engines(&engine_nodes).await?;
         let direct_port = if tun && settings.tun_stack == TunStack::Singbox {
@@ -2142,7 +2206,7 @@ impl Controller {
         let draft = Session {
             hub: match Hub::start(
                 settings.listen_port,
-                settings.allow_lan,
+                settings.allow_lan.then_some(settings.lan_password.as_str()),
                 Routing::basic(Vec::new(), "block"),
                 self.stats.clone(),
                 self.logs.clone(),
@@ -2160,6 +2224,7 @@ impl Controller {
             engines: engine_procs,
             front: None,
             front_apps: Vec::new(),
+            dns_verified: false,
             #[cfg(feature = "native-tun")]
             native: None,
             upstreams,
@@ -2248,17 +2313,30 @@ impl Controller {
                 self.teardown(s).await;
                 return Err(format!("TUN: {e}.\n\nNot connected, so that traffic does not leak. The routing table is in the log."));
             }
-            if settings.kill_switch && !c.linkdown_ignored.is_empty() {
-                self.logs.warn(format!(
-                    "[killswitch] {} is set: if Mosaic is killed, the system may skip the blocked routes and traffic would leak",
-                    c.linkdown_ignored.join(", ")
-                ));
+            if settings.kill_switch && !crate::linux_tun::guard_routes().is_complete() {
+                self.teardown(s).await;
+                return Err("TUN: the IPv4/IPv6 fallback routes for the kill switch are incomplete".into());
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if tun {
+            if let Err(e) = check_public_routes().await {
+                self.teardown(s).await;
+                return Err(e);
+            }
+        }
+        // Refresh an existing WFP block with the replacement interface before probing DNS.
+        let rearmed = cfg!(windows) && tun && settings.kill_switch && self.kill_armed.load(Relaxed);
+        if rearmed {
+            if let Err(e) = self.arm_kill_switch() {
+                self.teardown(s).await;
+                return Err(e);
             }
         }
         // DNS leak protection is fail-closed: if it cannot be put in place, or the system's
         // DNS does not go through the tunnel with it, there is no connection — a VPN that
         // silently leaks DNS is worse than one that refuses to connect.
-        if tun && settings.dns_leak_protection {
+        if tun && settings.dns_leak_protection && !cfg!(target_os = "android") {
             self.step("dns", None);
             let checked = match self.protect_dns(&mut s) {
                 Ok(()) => self.check_tunnel_dns().await,
@@ -2271,18 +2349,24 @@ impl Controller {
                      “DNS leak protection” in Settings → TUN (not recommended)."
                 ));
             }
+            s.dns_verified = true;
         }
         // Kill switch: fail-closed like DNS protection — if it cannot be put in place, no connection.
         if settings.kill_switch && kill_switch_supported(&settings) {
-            if let Err(e) = self.arm_kill_switch() {
-                self.teardown(s).await;
-                return Err(format!("{e}\n\nNot connected: the kill switch could not be enabled. Turn it off in Settings → TUN to connect without it."));
+            if !rearmed {
+                if let Err(e) = self.arm_kill_switch() {
+                    self.teardown(s).await;
+                    return Err(format!("{e}\n\nNot connected: the kill switch could not be enabled. Turn it off in Settings → TUN to connect without it."));
+                }
             }
         } else if self.kill_armed.load(Relaxed) {
             // Turned off (or no longer applicable). Windows: remove the filters. Linux: the new
             // helper runs without "ks" and owns the interface now — only the marker goes.
             #[cfg(windows)]
-            self.release_kill_switch_os();
+            if let Err(e) = self.release_kill_switch_os() {
+                self.teardown(s).await;
+                return Err(e);
+            }
             #[cfg(not(windows))]
             {
                 self.logs.push("[killswitch] off");
@@ -2310,7 +2394,9 @@ impl Controller {
         self.kill_armed.store(on, Relaxed);
         let path = self.dir.join(KILL_FLAG);
         if on {
-            let _ = std::fs::write(&path, now_ms().to_string());
+            if let Err(e) = store::write_private(&path, now_ms().to_string().as_bytes()) {
+                self.logs.error(format!("[killswitch] could not save the marker: {e}"));
+            }
         } else {
             let _ = std::fs::remove_file(&path);
         }
@@ -2324,8 +2410,8 @@ impl Controller {
             if let Ok(exe) = std::env::current_exe() {
                 apps.push(exe);
             }
-            let idx = crate::wfp::interface_index("Mosaic").ok();
-            crate::wfp::killswitch_install(idx, &apps).map_err(|e| format!("Kill switch: {e}"))?;
+            let idx = crate::wfp::interface_index("Mosaic").map_err(|e| format!("Kill switch: {e}"))?;
+            crate::wfp::killswitch_install(Some(idx), &apps).map_err(|e| format!("Kill switch: {e}"))?;
         }
         // Linux: the helper was started with "ks" and keeps the interface if Mosaic dies.
         if !self.kill_armed.load(Relaxed) {
@@ -2336,26 +2422,22 @@ impl Controller {
     }
 
     /// Lift the block: filters (Windows) or the held interface (Linux) go away.
-    fn release_kill_switch_os(&self) {
+    fn release_kill_switch_os(&self) -> Result<(), String> {
         #[cfg(windows)]
         if let Err(e) = crate::wfp::killswitch_remove() {
-            self.logs.push(format!("[killswitch] could not remove the filters: {e}"));
-            return;
+            return Err(format!("Could not remove kill switch filters: {e}"));
         }
         #[cfg(target_os = "linux")]
-        if std::path::Path::new("/sys/class/net/Mosaic").exists() {
-            let res = crate::linux_tun::helper_binary(&engines::bundled_copy_dir()).and_then(|exe| {
-                let out = std::process::Command::new(&exe).arg("clean").output().map_err(|e| e.to_string())?;
+        if std::path::Path::new("/sys/class/net/Mosaic").exists() || crate::linux_tun::guard_routes().any() {
+            let res = crate::linux_tun::helper_binary().and_then(|exe| {
+                let out = std::process::Command::new(&exe).arg(crate::linux_tun::CLEAN_ARG).output().map_err(|e| e.to_string())?;
                 if out.status.success() {
                     Ok(())
                 } else {
                     Err(String::from_utf8_lossy(&out.stdout).trim().trim_start_matches("error: ").to_string())
                 }
             });
-            if let Err(e) = res {
-                self.logs.push(format!("[killswitch] could not remove the interface: {e}"));
-                return;
-            }
+            res.map_err(|e| format!("Could not remove kill switch routes: {e}"))?;
             crate::net::set_bypass_interface(0);
             crate::net::set_bypass_device("");
         }
@@ -2363,6 +2445,7 @@ impl Controller {
             self.logs.push("[killswitch] off: traffic is no longer blocked");
         }
         self.set_kill_flag(false);
+        Ok(())
     }
 
     /// The user lifts the block while not connected ("Unblock the internet").
@@ -2371,11 +2454,7 @@ impl Controller {
         if g.session.is_some() {
             return Err("Mosaic is connected — disconnect to turn the kill switch off".into());
         }
-        self.release_kill_switch_os();
-        if self.kill_armed.load(Relaxed) {
-            return Err("The block could not be lifted — see the log".into());
-        }
-        Ok(())
+        self.release_kill_switch_os()
     }
 
     /// Block DNS that bypasses the tunnel (Windows WFP).
@@ -2397,11 +2476,8 @@ impl Controller {
         Ok(())
     }
 
-    /// Ask the system resolver (as every app does) for a never-seen name. Through the tunnel
-    /// the answer is a fake IP (198.18.0.0/15); a real answer or none means DNS goes elsewhere
-    /// or does not work. Windows only: there Mosaic's own lookups also use the system DNS
-    /// service, so the test sees exactly what apps see.
-    #[cfg(windows)]
+    /// Verify that the desktop system resolver gets only fake IPs for a fresh hostname.
+    #[cfg(any(windows, target_os = "linux"))]
     async fn check_tunnel_dns(&self) -> Result<(), String> {
         let name = format!("mosaic-dns-check-{}.example.com", now_ms());
         let mut last = String::new();
@@ -2410,7 +2486,7 @@ impl Controller {
                 Ok(Ok(addrs)) => {
                     let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
                     let fake = |ip: &std::net::IpAddr| matches!(ip, std::net::IpAddr::V4(v4) if (u32::from(*v4) & 0xFFFE_0000) == 0xC612_0000);
-                    if ips.iter().any(fake) {
+                    if !ips.is_empty() && ips.iter().all(fake) {
                         self.logs.push("[hub] DNS check passed: system DNS goes through the tunnel");
                         return Ok(());
                     }
@@ -2424,9 +2500,12 @@ impl Controller {
             }
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
-        self.log_dns_setup();
-        if let Some(hint) = nrpt_override() {
-            return Err(format!("DNS check failed: {hint}"));
+        #[cfg(windows)]
+        {
+            self.log_dns_setup();
+            if let Some(hint) = nrpt_override() {
+                return Err(format!("DNS check failed: {hint}"));
+            }
         }
         Err(format!("DNS check failed: names cannot be resolved in TUN mode ({last})."))
     }
@@ -2439,7 +2518,7 @@ impl Controller {
                       Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | Format-Table InterfaceAlias,ServerAddresses -AutoSize | Out-String -Width 200; \
                       Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Format-Table InterfaceAlias,NextHop,RouteMetric -AutoSize | Out-String -Width 200; \
                       Get-DnsClientNrptPolicy | Format-Table Namespace,NameServers -AutoSize | Out-String -Width 200";
-        if let Ok(out) = std::process::Command::new("powershell")
+        if let Ok(out) = crate::sys::powershell()
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(0x0800_0000)
             .output()
@@ -2450,7 +2529,7 @@ impl Controller {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     async fn check_tunnel_dns(&self) -> Result<(), String> {
         Ok(())
     }
@@ -2471,7 +2550,7 @@ impl Controller {
             resolver: s.resolver.clone(),
             fd: self.tun_fd.lock().unwrap().take(),
             #[cfg(target_os = "linux")]
-            helper: Some(crate::linux_tun::helper_binary(&engines::bundled_copy_dir())?),
+            helper: Some(crate::linux_tun::helper_binary()?),
             #[cfg(not(target_os = "linux"))]
             helper: None,
             kill_switch: st_kill_switch,
@@ -2489,6 +2568,17 @@ impl Controller {
         Err("This build has no native TUN stack".into())
     }
 
+    async fn check_session(&self, g: &mut Inner) {
+        if let Some(error) = g.session.as_mut().and_then(Session::tun_failure) {
+            self.logs.error(format!("[tun] {error}"));
+            if let Some(session) = g.session.take() {
+                self.teardown(session).await;
+            }
+            self.set_health("unknown", None, Some(error));
+            self.route_health.lock().unwrap().clear();
+        }
+    }
+
     async fn teardown(&self, s: Session) {
         #[cfg(feature = "native-tun")]
         let native = s.native;
@@ -2498,6 +2588,7 @@ impl Controller {
         let system_proxy = s.system_proxy;
         #[cfg(windows)]
         let dns_guard = s.dns_guard;
+        hub.stop().await;
         if system_proxy {
             if let Err(e) = sys::unset_system_proxy() {
                 self.logs.push(format!("[hub] could not disable the system proxy: {e}"));
@@ -2511,7 +2602,6 @@ impl Controller {
         if let Some(f) = front {
             f.stop().await;
         }
-        hub.stop();
         for p in engines {
             p.stop().await;
         }
@@ -2522,21 +2612,24 @@ impl Controller {
 
     /// The user disconnects (or quits): the kill switch is lifted as well.
     pub async fn disconnect(&self) {
-        let armed = self.kill_armed.load(Relaxed);
-        if armed {
-            // The helper removes the interface instead of holding it.
-            self.kill_armed.store(false, Relaxed);
-        }
-        self.drop_session().await;
+        let mut g = self.inner.lock().await;
+        let armed = self.kill_armed.swap(false, Relaxed);
+        self.drop_session_locked(&mut g).await;
         if armed {
             self.kill_armed.store(true, Relaxed);
-            self.release_kill_switch_os();
+            if let Err(e) = self.release_kill_switch_os() {
+                self.logs.error(format!("[killswitch] {e}"));
+            }
         }
     }
 
-    /// End the session for a reconnect: the kill switch (if any) stays in force meanwhile.
+    /// End the session for a reconnect while preserving the current kill switch.
     async fn drop_session(&self) {
         let mut g = self.inner.lock().await;
+        self.drop_session_locked(&mut g).await;
+    }
+
+    async fn drop_session_locked(&self, g: &mut Inner) {
         if let Some(s) = g.session.take() {
             self.teardown(s).await;
             self.logs.push("[hub] disconnected");
@@ -2550,7 +2643,9 @@ impl Controller {
     }
 
     pub async fn is_connected(&self) -> bool {
-        self.inner.lock().await.session.is_some()
+        let mut g = self.inner.lock().await;
+        self.check_session(&mut g).await;
+        g.session.is_some()
     }
 
     // ------------------------------------------------------------ latency

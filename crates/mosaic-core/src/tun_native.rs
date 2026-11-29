@@ -92,6 +92,15 @@ impl NativeTun {
         }
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        #[cfg(windows)]
+        return self.inner.is_running();
+        #[cfg(unix)]
+        return !self.task.is_finished();
+        #[cfg(not(any(windows, unix)))]
+        false
+    }
+
     /// `hold`: Linux — leave the interface and its routes in place (a reconnect is coming,
     /// or the kill switch must keep blocking); the next run takes them over.
     pub async fn stop(self, hold: bool) {
@@ -209,11 +218,13 @@ mod stack {
         let mut stack = IpStack::new(cfg, Counted { dev, c: c.clone() });
         let dns_state = Arc::new(DnsState { fake: Mutex::new(FakeIpPool::default()), real });
         tokio::spawn(async move {
+            let mut flows = tokio::task::JoinSet::new();
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             let mut last = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             loop {
                 let accepted = tokio::select! {
-                    a = stack.accept() => a,
+                    a = stack.accept(), if flows.len() < 1024 => a,
+                    _ = flows.join_next(), if !flows.is_empty() => continue,
                     _ = tick.tick() => {
                         let now = (c.pkts_in.load(Relaxed), c.pkts_out.load(Relaxed), c.tcp.load(Relaxed), c.udp.load(Relaxed), c.dns.load(Relaxed), c.errors.load(Relaxed));
                         if now != last {
@@ -231,7 +242,7 @@ mod stack {
                         c.tcp.fetch_add(1, Relaxed);
                         let (src, dst) = (tcp.local_addr(), tcp.peer_addr());
                         let (r, s, d, c2, l) = (routing.clone(), stats.clone(), dns_state.clone(), c.clone(), logs.clone());
-                        tokio::spawn(async move {
+                        flows.spawn(async move {
                             if let Err(e) = handle_tcp(tcp, src, dst, r, s, d).await {
                                 // Idle flows closed by the stack are not errors.
                                 if e.kind() == std::io::ErrorKind::TimedOut {
@@ -247,7 +258,7 @@ mod stack {
                         let (src, dst) = (udp.local_addr(), udp.peer_addr());
                         if dst.port() == 53 { c.dns.fetch_add(1, Relaxed); } else { c.udp.fetch_add(1, Relaxed); }
                         let (r, s, d, c2, l) = (routing.clone(), stats.clone(), dns_state.clone(), c.clone(), logs.clone());
-                        tokio::spawn(async move {
+                        flows.spawn(async move {
                             if let Err(e) = handle_udp(udp, src, dst, r, s, d).await {
                                 // Idle flows closed by the stack are not errors.
                                 if e.kind() == std::io::ErrorKind::TimedOut {
@@ -493,8 +504,12 @@ mod win {
     // ------------------------------------------------------------ OS plumbing
 
     fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(cmd)
-            .args(args)
+        let mut command = if cmd == "powershell" {
+            crate::sys::powershell()
+        } else {
+            Command::new(crate::sys::system_command(cmd))
+        };
+        let out = command.args(args)
             .creation_flags(0x0800_0000)
             .output()
             .map_err(|e| format!("{cmd}: {e}"))?;
@@ -526,12 +541,9 @@ mod win {
     }
 
     fn load_wintun() -> Result<wintun::Wintun, String> {
-        let found = crate::engines::search_dirs().into_iter().map(|d| d.join("wintun.dll")).find(|p| p.is_file());
-        let res = match &found {
-            Some(p) => unsafe { wintun::load_from_path(p) },
-            None => unsafe { wintun::load() },
-        };
-        res.map_err(|e| format!("cannot load wintun.dll ({e:?}); put it into the engines folder"))
+        let path = crate::engines::find_binary("wintun.dll")
+            .ok_or("wintun.dll missing from the Mosaic installation")?;
+        unsafe { wintun::load_from_path(path) }.map_err(|e| format!("cannot load wintun.dll ({e:?})"))
     }
 
     // ------------------------------------------------------------ start / stop
@@ -616,16 +628,18 @@ mod win {
         // Answers cached before the tunnel came up would skip it.
         let _ = run("ipconfig", &["/flushdns"]);
         // IPv6: capture it too so it cannot bypass the tunnel (DNS answers are IPv4-only).
-        let _ = netsh(&["interface", "ipv6", "set", "address", TUN_NAME, "fdfe:dcba:9876::1/126", "store=active"]);
+        netsh(&["interface", "ipv6", "set", "address", TUN_NAME, "fdfe:dcba:9876::1/126", "store=active"])?;
         for half in ["::/1", "8000::/1"] {
-            if let Err(e) = netsh(&["interface", "ipv6", "add", "route", half, TUN_NAME, "fdfe:dcba:9876::2", "metric=1", "store=active"]) {
-                r.logs.push(format!("[tun] IPv6 route {half}: {e}"));
-            }
+            netsh(&["interface", "ipv6", "add", "route", half, TUN_NAME, "fdfe:dcba:9876::2", "metric=1", "store=active"])?;
         }
         Ok(())
     }
 
     impl Running {
+        pub(super) fn is_running(&self) -> bool {
+            !self.task.is_finished()
+        }
+
         pub async fn stop(self) {
             self.task.abort();
             crate::net::set_bypass_interface(0);
@@ -695,7 +709,6 @@ mod linux_side {
         let (phys, gw) = linux_tun::physical_default_route().ok_or("no IPv4 default route (is the network connected?)")?;
         let bypass: Vec<String> = p.server_ips.iter().filter(|ip| ip.is_ipv4()).map(|ip| ip.to_string()).collect();
         let dns: Vec<String> = linux_tun::resolv_nameservers().iter().map(|ip| ip.to_string()).filter(|ip| !bypass.contains(ip)).collect();
-        let uid = unsafe { libc::getuid() }.to_string();
         let join = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
         p.logs.push(format!(
             "[tun] physical interface {phys} (gateway {}) · {} bypass routes · DNS into the tunnel: {} · kill switch {}",
@@ -711,7 +724,6 @@ mod linux_side {
         }
         let mut child = cmd
             .arg(HELPER_ARG)
-            .arg(&uid)
             .arg(&phys)
             .arg(gw.map(|g| g.to_string()).unwrap_or_else(|| "-".into()))
             .arg(join(&bypass))

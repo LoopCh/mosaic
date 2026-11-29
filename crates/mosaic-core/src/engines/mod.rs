@@ -25,6 +25,11 @@ pub fn compile(kind: EngineKind, slots: &[Slot]) -> Result<Value, String> {
 /// Directories searched for engine binaries, in order. Engines updated from
 /// the app live in the data folder and take priority over the bundled ones.
 pub fn search_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    if crate::sys::is_admin() {
+        return crate::sys::trusted_install_dir().ok()
+            .map(|dir| vec![dir.join("engines")]).unwrap_or_default();
+    }
     let mut v = Vec::new();
     if let Ok(d) = std::env::var("MOSAIC_ENGINES") {
         v.push(PathBuf::from(d));
@@ -76,8 +81,18 @@ pub fn has_updates() -> bool {
     EngineKind::ALL.iter().any(|k| d.join(k.exe_name()).is_file())
 }
 
+pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if crate::sys::is_admin() {
+        let dir = crate::sys::trusted_install_dir().ok()?.join("engines");
+        let path = dir.join(name).canonicalize().ok()?;
+        return (path.parent() == Some(dir.as_path()) && path.is_file()).then_some(path);
+    }
+    search_dirs().into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
 pub fn find(kind: EngineKind) -> Option<PathBuf> {
-    search_dirs().into_iter().map(|d| d.join(kind.exe_name())).find(|p| p.is_file())
+    find_binary(kind.exe_name())
 }
 
 pub(crate) fn sni_or<'a>(sni: &'a str, server: &'a str) -> &'a str {

@@ -103,6 +103,17 @@ fn secs(ms: u64) -> String {
     }
 }
 
+pub(crate) struct ConnectionGuard<'a> {
+    stats: &'a Stats,
+    conn: &'a ConnEntry,
+}
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.stats.close(self.conn, None);
+    }
+}
+
 impl Stats {
     pub fn set_logs(&self, logs: Arc<LogBuf>) {
         let _ = self.logs.set(logs);
@@ -148,6 +159,10 @@ impl Stats {
         e
     }
 
+    pub(crate) fn track<'a>(&'a self, conn: &'a ConnEntry) -> ConnectionGuard<'a> {
+        ConnectionGuard { stats: self, conn }
+    }
+
     pub fn add(&self, conn: &ConnEntry, n: u64, upload: bool) {
         if upload {
             conn.up.fetch_add(n, Relaxed);
@@ -159,7 +174,9 @@ impl Stats {
     }
 
     pub fn close(&self, conn: &ConnEntry, error: Option<String>) {
-        self.active.lock().unwrap().remove(&conn.id);
+        if self.active.lock().unwrap().remove(&conn.id).is_none() {
+            return;
+        }
         self.node_signal(conn, error.as_deref());
         self.log_close(conn, error.as_deref());
         let mut c = self.closed.lock().unwrap();

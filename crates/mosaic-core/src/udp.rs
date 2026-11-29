@@ -112,6 +112,7 @@ struct Session {
     process: Option<String>,
     client_sock: Arc<UdpSocket>,
     client: Option<SocketAddr>,
+    peer_ip: IpAddr,
     shared: SharedRouting,
     stats: Arc<Stats>,
     dests: HashMap<String, Dest>,
@@ -137,6 +138,7 @@ pub async fn associate(mut ctrl: TcpStream, shared: SharedRouting, stats: Arc<St
         process,
         client_sock: sock.clone(),
         client: None,
+        peer_ip: ctrl.peer_addr()?.ip(),
         shared,
         stats,
         dests: HashMap::new(),
@@ -159,19 +161,21 @@ pub async fn associate(mut ctrl: TcpStream, shared: SharedRouting, stats: Arc<St
             },
         }
     }
-    sess.close();
     Ok(())
 }
 
 impl Session {
     async fn on_packet(&mut self, pkt: &[u8], from: SocketAddr) {
+        if from.ip() != self.peer_ip {
+            return;
+        }
+        let Some((host, port, hl)) = parse_udp_header(pkt) else { return };
         match self.client {
             None => self.client = Some(from),
             Some(c) if c != from => return,
             _ => {}
         }
         let client = from;
-        let Some((host, port, hl)) = parse_udp_header(pkt) else { return };
         let payload = &pkt[hl..];
         let key = format!("{host}:{port}");
 
@@ -281,7 +285,10 @@ impl Session {
         Ok(s)
     }
 
-    fn close(self) {
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
         for t in &self.tasks {
             t.abort();
         }
@@ -319,6 +326,7 @@ where
     let (decision, rule) = routing.guard_udp(decided, &host, port, process.as_deref(), &first);
     let (outbound, engine) = outbound_label(&decision);
     let conn = stats.open(&host, port, "udp", process.as_deref(), rule, outbound, engine);
+    let _tracked = stats.track(&conn);
     let res = flow_inner(flow, &first, &host, port, decision, &routing, &conn, &stats).await;
     stats.close(&conn, res.as_ref().err().map(|e| e.to_string()));
     res

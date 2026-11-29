@@ -171,43 +171,31 @@ pub fn install_bundled(dest: &Path) -> Vec<String> {
 
 // ---------------------------------------------------------------- TUN permission
 
-/// A separate copy of sing-box only for the TUN adapter: the capability goes to this
-/// file alone. (A process started from a file with capabilities becomes "non-dumpable",
-/// so the adapter could no longer see which program owns its sockets — that broke
-/// loop prevention for the sing-box engine when both shared one file.)
-/// Copy `src` to `dst` (executable) unless an identical-looking copy is there already.
-/// A fresh copy has no capabilities: they are granted again on the next TUN connect.
-pub fn copy_if_changed(src: &Path, dst: &Path) -> Result<PathBuf, String> {
-    let src_meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let same = std::fs::metadata(dst).map(|d| d.len() == src_meta.len() && d.modified().ok() >= src_meta.modified().ok()).unwrap_or(false);
-    if !same {
-        let dir = dst.parent().ok_or("bad path")?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!(".{}.tmp", dst.file_name().unwrap_or_default().to_string_lossy()));
-        std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
+/// Resolve an administrator-installed executable without trusting user-writable directories.
+pub(crate) fn system_binary(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let trusted = |p: &Path| -> Result<(), String> {
+        for component in p.ancestors() {
+            let meta = std::fs::symlink_metadata(component).map_err(|e| format!("{}: {e}", component.display()))?;
+            if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err(format!("{} must be owned by root and writable only by root", component.display()));
+            }
+        }
+        Ok(())
+    };
+    let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    trusted(&path)?;
+    if !path.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
     }
-    Ok(dst.to_path_buf())
+    Ok(path)
 }
 
-pub fn tun_binary(engine: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let dst = dir.join("sing-box-tun");
-    let src_meta = std::fs::metadata(engine).map_err(|e| format!("{}: {e}", engine.display()))?;
-    let same = std::fs::metadata(&dst).map(|d| d.len() == src_meta.len() && d.modified().ok() >= src_meta.modified().ok()).unwrap_or(false);
-    if !same {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join(".sing-box-tun.tmp");
-        std::fs::copy(engine, &tmp).map_err(|e| e.to_string())?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
-    }
-    Ok(dst)
+pub(crate) fn tun_binary() -> Result<PathBuf, String> {
+    system_binary(Path::new("/usr/local/libexec/mosaic/sing-box-tun"))
+        .map_err(|e| format!("Install the system sing-box TUN adapter as described in docs/BUILDING.md, or select Mosaic TUN: {e}"))
 }
-
-const CAPS: &str = "cap_net_admin,cap_net_raw,cap_net_bind_service+ep";
 
 /// True if `exe` carries file capabilities (set by `grant_tun`).
 pub fn has_caps(exe: &Path) -> bool {
@@ -218,83 +206,21 @@ pub fn has_caps(exe: &Path) -> bool {
     n > 0
 }
 
-const POLKIT_RULE: &str = "/etc/polkit-1/rules.d/49-mosaic.rules";
-
-/// systemd-resolved is in use: the TUN adapter then sets the DNS of its interface through
-/// it, and polkit asks for a password every time ("reset name resolution settings",
-/// "flush DNS caches") unless a rule allows it.
-fn resolved_active() -> bool {
-    Path::new("/run/systemd/resolve/io.systemd.Resolve").exists() || Path::new("/run/systemd/resolve/resolv.conf").exists()
-}
-
-fn polkit_rule_text(user: &str) -> String {
-    let user = user.replace(['"', '\\'], "");
-    format!(
-        r#"// Installed by Mosaic: lets {user} set and reset the DNS of network interfaces
-// (what the Mosaic TUN adapter does on connect/disconnect) without a password.
-// Delete this file to undo.
-polkit.addRule(function(action, subject) {{
-    var ids = ["org.freedesktop.resolve1.set-dns-servers", "org.freedesktop.resolve1.set-domains",
-               "org.freedesktop.resolve1.set-default-route", "org.freedesktop.resolve1.set-llmnr",
-               "org.freedesktop.resolve1.set-mdns", "org.freedesktop.resolve1.set-dnssec",
-               "org.freedesktop.resolve1.set-dns-over-tls", "org.freedesktop.resolve1.revert",
-               "org.freedesktop.resolve1.flush-caches", "org.freedesktop.resolve1.reset-server-features"];
-    if (ids.indexOf(action.id) >= 0 && subject.user == "{user}" && subject.local && subject.active) {{
-        return polkit.Result.YES;
-    }}
-}});
-"#
-    )
-}
-
-/// Nothing to ask: the capability is set and (with systemd-resolved) the polkit rule exists.
-pub fn tun_ready(exe: &Path) -> bool {
-    let user = std::env::var("USER").unwrap_or_default();
-    has_caps(exe) && !(resolved_active() && !user.is_empty() && user != "root" && !Path::new(POLKIT_RULE).exists())
-}
-
-/// Let `exe` (our copy of sing-box) create TUN interfaces without running Mosaic as
-/// root, and (with systemd-resolved) let the user change interface DNS without a password.
-/// One password prompt (polkit) for both; nothing happens if both are already in place.
+/// Only the packaged helper can be enabled from the UI. A third-party privileged
+/// adapter must be provisioned and authorized by the administrator.
 pub fn grant_tun(exe: &Path) -> Result<(), String> {
-    let need_caps = !has_caps(exe);
-    let user = std::env::var("USER").unwrap_or_default();
-    let need_rule = resolved_active() && !user.is_empty() && user != "root" && !Path::new(POLKIT_RULE).exists();
-    if !need_caps && !need_rule {
-        return Ok(());
+    let helper = crate::linux_tun::helper_binary()?;
+    if exe != helper {
+        return Err("The administrator must grant the installed sing-box TUN adapter its network capabilities".into());
     }
-    let pkexec = which("pkexec").ok_or("pkexec not found: install polkit, or run once: sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep <sing-box>")?;
-    let setcap = which("setcap");
-    if need_caps && setcap.is_none() {
-        return Err("setcap not found: install libcap2-bin (Debian/Ubuntu) or libcap (Fedora/Arch)".into());
-    }
-    let rule_tmp = std::env::temp_dir().join(format!("mosaic-polkit-{}.rules", std::process::id()));
-    if need_rule {
-        std::fs::write(&rule_tmp, polkit_rule_text(&user)).map_err(|e| e.to_string())?;
-    }
-    // One privileged shell: $1 setcap, $2 caps, $3 exe, $4 rule file ("" = skip), $5 target.
-    let script = r#"set -e
-if [ -n "$1" ]; then "$1" "$2" "$3"; fi
-if [ -n "$4" ]; then install -D -m 0644 "$4" "$5"; fi"#;
-    let out = Command::new(pkexec)
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .arg("sh")
-        .arg(if need_caps { setcap.unwrap().into_os_string() } else { "".into() })
-        .arg(CAPS)
-        .arg(exe)
-        .arg(if need_rule { rule_tmp.clone().into_os_string() } else { "".into() })
-        .arg(POLKIT_RULE)
-        .output()
-        .map_err(|e| format!("pkexec: {e}"));
-    let _ = std::fs::remove_file(&rule_tmp);
-    let out = out?;
-    if out.status.code() == Some(126) || out.status.code() == Some(127) {
-        return Err("permission for TUN was not granted".into());
-    }
-    if need_caps && !has_caps(exe) {
-        return Err(format!("setcap failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let pkexec = system_binary(Path::new("/usr/bin/pkexec"))?;
+    let setcap = ["/usr/sbin/setcap", "/usr/bin/setcap"].iter()
+        .find_map(|path| system_binary(Path::new(path)).ok())
+        .ok_or("setcap not found: install libcap2-bin or libcap")?;
+    let out = Command::new(pkexec).arg(setcap)
+        .arg("cap_net_admin+ep").arg(helper).output().map_err(|e| format!("pkexec: {e}"))?;
+    if !out.status.success() || !has_caps(exe) {
+        return Err(format!("could not grant TUN permission: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
 }

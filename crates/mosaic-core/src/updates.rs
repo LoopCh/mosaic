@@ -269,32 +269,60 @@ fn finish_unpack(kind: EngineKind, staging: &Path, got: Vec<String>) -> Result<V
     Ok(got)
 }
 
-/// Move `files` from `from` into `to`, keeping the replaced ones in `backup`.
-pub fn swap_in(files: &[String], from: &Path, to: &Path, backup: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(backup);
-    std::fs::create_dir_all(backup).map_err(|e| e.to_string())?;
-    for f in files {
-        let dst = to.join(f);
-        if dst.exists() {
-            std::fs::rename(&dst, backup.join(f)).map_err(|e| format!("{f}: {e}"))?;
-        }
-        std::fs::rename(from.join(f), &dst).map_err(|e| format!("{f}: {e}"))?;
-    }
-    Ok(())
+/// Records precisely which files changed so an interrupted swap can be undone.
+pub(crate) struct EngineSwap {
+    entries: Vec<(PathBuf, Option<PathBuf>, bool)>,
 }
 
-/// Undo `swap_in`: restore the backed-up files (or remove new ones that had no predecessor).
-pub fn roll_back(files: &[String], to: &Path, backup: &Path) {
-    for f in files {
-        let b = backup.join(f);
-        let dst = to.join(f);
-        if b.exists() {
-            let _ = std::fs::remove_file(&dst);
-            let _ = std::fs::rename(&b, &dst);
-        } else {
-            let _ = std::fs::remove_file(&dst);
+impl EngineSwap {
+    pub(crate) fn install(files: &[String], from: &Path, to: &Path, backup: &Path) -> Result<Self, String> {
+        let mut swap = Self { entries: Vec::new() };
+        if let Err(e) = swap.apply(files, from, to, backup) {
+            return Err(match swap.rollback() {
+                Ok(()) => e,
+                Err(undo) => format!("{e}; rollback failed: {undo}"),
+            });
         }
+        Ok(swap)
+    }
+
+    fn apply(&mut self, files: &[String], from: &Path, to: &Path, backup: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        std::fs::create_dir(backup).map_err(|e| e.to_string())?;
+        for f in files {
+            let dst = to.join(f);
+            let old = match std::fs::symlink_metadata(&dst) {
+                Ok(meta) if meta.is_file() => {
+                    let old = backup.join(f);
+                    std::fs::rename(&dst, &old).map_err(|e| format!("{f}: {e}"))?;
+                    Some(old)
+                }
+                Ok(_) => return Err(format!("{f}: destination is not a regular file")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{f}: {e}")),
+            };
+            self.entries.push((dst.clone(), old, false));
+            std::fs::rename(from.join(f), &dst).map_err(|e| format!("{f}: {e}"))?;
+            self.entries.last_mut().unwrap().2 = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (dst, old, installed) in self.entries.into_iter().rev() {
+            let result = if let Some(old) = old {
+                std::fs::rename(old, &dst)
+            } else if installed {
+                std::fs::remove_file(&dst)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                errors.push(format!("{}: {e}", dst.display()));
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 }
 
@@ -339,6 +367,27 @@ pub async fn download_app_installer(dir: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_swap_preserves_files_it_has_not_reached() {
+        let root = std::env::temp_dir().join(format!("mosaic-test-swap-{}", std::process::id()));
+        let from = root.join("stage");
+        let to = root.join("installed");
+        let backup = root.join("backup");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let files = ["first", "missing-from-stage", "untouched"].map(String::from);
+        for name in &files {
+            std::fs::write(to.join(name), name).unwrap();
+        }
+        std::fs::write(from.join(&files[0]), b"new").unwrap();
+
+        assert!(EngineSwap::install(&files, &from, &to, &backup).is_err());
+        for name in &files {
+            assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), *name);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn versions() {

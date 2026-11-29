@@ -1,6 +1,5 @@
 //! Linux: Mosaic's own TUN stack, prepared by a small privileged helper
-//! (`crates/mosaic-tun-helper`, installed next to Mosaic; run from a copy that
-//! carries `cap_net_admin`, granted once like the sing-box adapter). The helper:
+//! (`crates/mosaic-tun-helper`, system-installed and granted `cap_net_admin`). The helper:
 //!   1. creates a *persistent* TUN interface owned by the user, so the unprivileged
 //!      Mosaic process can attach to it (TUNSETIFF on an interface you own needs no rights);
 //!   2. after Mosaic has attached ("go"), sets the routes: 0/1 + 128/1 into the TUN,
@@ -13,11 +12,12 @@
 //!
 //! Protocol on stdout: `created`, then `ready`, or `error: …` at any point.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 pub const TUN_NAME: &str = "Mosaic";
-pub const HELPER_ARG: &str = "run";
+pub const HELPER_ARG: &str = "run-v2";
+pub const CLEAN_ARG: &str = "clean-v2";
 
 // ---------------------------------------------------------------- shared helpers (both sides)
 
@@ -43,26 +43,44 @@ pub fn ifindex(name: &str) -> Option<u32> {
     std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok()
 }
 
-/// IPv4 nameservers from /etc/resolv.conf that are not local stubs (127.x).
-pub fn resolv_nameservers() -> Vec<Ipv4Addr> {
+/// Non-loopback IPv4 and IPv6 nameservers from /etc/resolv.conf.
+pub fn resolv_nameservers() -> Vec<IpAddr> {
     let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .filter_map(|v| v.trim().parse::<Ipv4Addr>().ok())
+        .filter_map(|v| v.split_whitespace().next())
+        .filter_map(|v| v.split('%').next()?.parse::<IpAddr>().ok())
         .filter(|ip| !ip.is_loopback())
         .collect()
 }
 
-/// Our copy of the TUN helper (installed next to the Mosaic binary) that carries the capability.
-pub fn helper_binary(dir: &Path) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let here = exe.parent().ok_or("no exe dir")?;
-    // deb/rpm: /usr/bin, AppImage: $APPDIR/usr/bin, development: target/<profile>.
-    let src = [here.join("mosaic-tun-helper"), here.join("../lib/Mosaic/mosaic-tun-helper")]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or("mosaic-tun-helper was not found next to Mosaic (use the sing-box TUN stack, or reinstall)")?;
-    crate::linux::copy_if_changed(&src, &dir.join("mosaic-tun-helper"))
+/// The privileged helper must be installed outside user-writable directories.
+pub fn helper_binary() -> Result<PathBuf, String> {
+    ["/usr/bin/mosaic-tun-helper", "/usr/local/libexec/mosaic/mosaic-tun-helper"]
+        .iter()
+        .filter_map(|path| crate::linux::system_binary(Path::new(path)).ok())
+        .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == b"2\n"))
+        .ok_or_else(|| "Install a matching system mosaic-tun-helper from the Mosaic package or follow docs/BUILDING.md".into())
+}
+
+/// Allow new engine endpoints through a held native TUN before probing them.
+pub(crate) async fn prepare_bypass(server_ips: &[IpAddr]) -> Result<(), String> {
+    if !Path::new("/sys/class/net/Mosaic").exists() {
+        return Err("The held TUN interface is gone. Unblock the internet before reconnecting".into());
+    }
+    let (phys, gw) = physical_default_route().ok_or("No physical IPv4 default route")?;
+    let gw = gw.map(|gw| gw.to_string()).unwrap_or_else(|| "-".into());
+    let ips = server_ips.iter().filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let mut command = tokio::process::Command::new(helper_binary()?);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5),
+        command.args(["bypass-v2", &phys, &gw, &ips]).kill_on_drop(true).output())
+        .await.map_err(|_| "Timed out preparing the node routes")?
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
 }
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
@@ -176,6 +194,28 @@ pub fn route_check() -> RouteCheck {
         }
     }
     c
+}
+
+pub(crate) struct GuardRoutes { count: usize }
+
+impl GuardRoutes {
+    pub(crate) fn is_complete(&self) -> bool { self.count == 4 }
+    pub(crate) fn any(&self) -> bool { self.count > 0 }
+}
+
+pub(crate) fn guard_routes() -> GuardRoutes {
+    let Some(ip) = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"].into_iter()
+        .find(|p| Path::new(p).is_file()) else { return GuardRoutes { count: 0 } };
+    let count = [("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")]
+        .into_iter()
+        .filter(|(family, prefix)| {
+            std::process::Command::new(ip).args([*family, "route", "show", "exact", *prefix, "proto", "242"])
+                .output().is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    fields.first() == Some(&"blackhole") && fields.windows(2).any(|f| f == ["metric", "42760"])
+                }))
+        }).count();
+    GuardRoutes { count }
 }
 
 /// `ip route`, `ip -6 route` and `ip rule` as text (for the log and the diagnostic report:

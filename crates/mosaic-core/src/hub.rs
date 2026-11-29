@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::geo::GeoData;
@@ -22,6 +22,8 @@ use crate::rules;
 use crate::stats::{ConnEntry, Stats};
 use crate::util::LogBuf;
 
+const MAX_CLIENTS: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BUF: usize = 16 * 1024;
 /// A TCP connection with no data in either direction for this long is closed
@@ -278,37 +280,52 @@ pub fn outbound_label(d: &Decision) -> (String, Option<String>) {
 pub struct Hub {
     pub port: u16,
     task: JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
     routing: SharedRouting,
 }
 
 impl Hub {
-    /// `allow_lan`: listen on all interfaces instead of loopback only.
-    pub async fn start(port: u16, allow_lan: bool, routing: Routing, stats: Arc<Stats>, logs: Arc<LogBuf>) -> Result<Hub, String> {
-        let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    /// A LAN password enables listening on non-loopback interfaces.
+    pub async fn start(port: u16, lan_password: Option<&str>, routing: Routing, stats: Arc<Stats>, logs: Arc<LogBuf>) -> Result<Hub, String> {
+        if lan_password.is_some_and(|p| !valid_lan_password(p)) {
+            return Err("LAN proxy access requires a password of 12–255 printable ASCII characters".into());
+        }
+        let host = if lan_password.is_some() { "0.0.0.0" } else { "127.0.0.1" };
+        let lan_password: Option<Arc<str>> = lan_password.map(Arc::from);
         let listener = TcpListener::bind((host, port))
             .await
             .map_err(|e| format!("{host}:{port} is busy or unavailable: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let routing: SharedRouting = Arc::new(RwLock::new(Arc::new(routing)));
         let shared = routing.clone();
         logs.push(format!("[hub] listening on {host}:{port} (SOCKS5 + HTTP)"));
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
+            let mut clients = JoinSet::new();
             loop {
-                match listener.accept().await {
-                    Ok((sock, _)) => {
-                        let shared = shared.clone();
-                        let stats = stats.clone();
-                        tokio::spawn(async move {
-                            let _ = handle(sock, shared, stats).await;
-                        });
-                    }
-                    Err(e) => {
-                        logs.push(format!("[hub] accept: {e}"));
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = clients.join_next(), if !clients.is_empty() => {}
+                    result = listener.accept(), if clients.len() < MAX_CLIENTS => match result {
+                        Ok((sock, peer)) => {
+                            let shared = shared.clone();
+                            let stats = stats.clone();
+                            let password = if peer.ip().is_loopback() { None } else { lan_password.clone() };
+                            clients.spawn(async move {
+                                let _ = handle(sock, shared, stats, password.as_deref()).await;
+                            });
+                        }
+                        Err(e) => {
+                            logs.push(format!("[hub] accept: {e}"));
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
+            drop(listener);
+            clients.shutdown().await;
         });
-        Ok(Hub { port, task, routing })
+        Ok(Hub { port, task, stop, routing })
     }
 
     pub fn update(&self, routing: Routing) {
@@ -319,8 +336,9 @@ impl Hub {
         self.routing.clone()
     }
 
-    pub fn stop(self) {
-        self.task.abort();
+    pub async fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
     }
 }
 
@@ -343,39 +361,38 @@ pub(crate) fn peer_process(s: &TcpStream, _routing: &Routing) -> Option<String> 
     crate::procinfo::process_of(peer, crate::procinfo::Proto::Tcp).filter(|p| !p.starts_with("sing-box"))
 }
 
-async fn handle(mut s: TcpStream, shared: SharedRouting, stats: Arc<Stats>) -> io::Result<()> {
+pub(crate) fn valid_lan_password(password: &str) -> bool {
+    (12..=255).contains(&password.len()) && password.bytes().all(|b| (b'!'..=b'~').contains(&b))
+}
+
+async fn handle(mut s: TcpStream, shared: SharedRouting, stats: Arc<Stats>, password: Option<&str>) -> io::Result<()> {
     let _ = s.set_nodelay(true);
-    let first = s.read_u8().await?;
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let first = tokio::time::timeout_at(deadline, s.read_u8()).await??;
+    if first != 5 && !first.is_ascii_alphabetic() {
+        return Err(other("invalid proxy protocol"));
+    }
     let process = peer_process(&s, &current(&shared));
     if first == 5 {
-        socks5(s, shared, &stats, process).await
+        socks5(s, shared, &stats, process, deadline, password).await
     } else {
         let routing = current(&shared);
-        http(s, first, &routing, &stats, process.as_deref()).await
+        http(s, first, &routing, &stats, process.as_deref(), deadline, password).await
     }
 }
 
 // ---------------------------------------------------------------- SOCKS5
 
-async fn socks5(mut s: TcpStream, shared: SharedRouting, stats: &Arc<Stats>, process: Option<String>) -> io::Result<()> {
-    let n = s.read_u8().await? as usize;
-    let mut methods = vec![0u8; n];
-    s.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
-        s.write_all(&[5, 0xff]).await?;
-        return Ok(());
-    }
-    s.write_all(&[5, 0]).await?;
-    let mut h = [0u8; 4];
-    s.read_exact(&mut h).await?;
-    let (host, port) = read_addr(&mut s, h[3]).await?;
-    match h[1] {
+async fn socks5(mut s: TcpStream, shared: SharedRouting, stats: &Arc<Stats>, process: Option<String>, deadline: tokio::time::Instant, password: Option<&str>) -> io::Result<()> {
+    let (command, host, port) = tokio::time::timeout_at(deadline, socks_request(&mut s, password)).await??;
+    match command {
         1 => {
             let routing = current(&shared);
             match connect_target(&host, port, process.as_deref(), &routing, stats).await {
                 Ok((up, conn)) => {
+                    let _tracked = stats.track(&conn);
                     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                    relay(s, up, conn, stats.clone()).await
+                    relay(s, up, conn.clone(), stats.clone()).await
                 }
                 Err(e) => {
                     let code = if e.kind() == io::ErrorKind::PermissionDenied { 2 } else { 5 };
@@ -390,6 +407,36 @@ async fn socks5(mut s: TcpStream, shared: SharedRouting, stats: &Arc<Stats>, pro
             Ok(())
         }
     }
+}
+
+async fn socks_request(s: &mut TcpStream, password: Option<&str>) -> io::Result<(u8, String, u16)> {
+    let mut methods = vec![0u8; s.read_u8().await? as usize];
+    s.read_exact(&mut methods).await?;
+    let method = if password.is_some() { 2 } else { 0 };
+    if !methods.contains(&method) {
+        s.write_all(&[5, 0xff]).await?;
+        return Err(other("unsupported SOCKS authentication"));
+    }
+    s.write_all(&[5, method]).await?;
+    if let Some(password) = password {
+        let version = s.read_u8().await?;
+        let mut user = vec![0; s.read_u8().await? as usize];
+        s.read_exact(&mut user).await?;
+        let mut supplied = vec![0; s.read_u8().await? as usize];
+        s.read_exact(&mut supplied).await?;
+        let valid = version == 1 && user == b"mosaic" && supplied == password.as_bytes();
+        s.write_all(&[1, u8::from(!valid)]).await?;
+        if !valid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let mut h = [0u8; 4];
+    s.read_exact(&mut h).await?;
+    if h[0] != 5 || h[2] != 0 {
+        return Err(other("invalid SOCKS request"));
+    }
+    let (host, port) = read_addr(s, h[3]).await?;
+    Ok((h[1], host, port))
 }
 
 pub(crate) async fn read_addr<R: AsyncRead + Unpin>(r: &mut R, atyp: u8) -> io::Result<(String, u16)> {
@@ -489,26 +536,52 @@ pub(crate) fn split_hp(s: &str, default_port: u16) -> io::Result<(String, u16)> 
     }
 }
 
-async fn http(mut s: TcpStream, first: u8, routing: &Routing, stats: &Arc<Stats>, process: Option<&str>) -> io::Result<()> {
+async fn http_head(s: &mut TcpStream, first: u8) -> io::Result<(Vec<u8>, usize)> {
+    const HEADER_LIMIT: usize = 64 * 1024;
     let mut buf = vec![first];
     let mut tmp = [0u8; 4096];
+    let mut scan_from = 0;
     let head_end = loop {
-        if let Some(p) = find(&buf, b"\r\n\r\n") {
-            break p + 4;
+        if let Some(offset) = find(&buf[scan_from..], b"\r\n\r\n") {
+            break scan_from + offset + 4;
         }
-        if buf.len() > 64 * 1024 {
+        let remaining = HEADER_LIMIT - buf.len();
+        if remaining == 0 {
             return Err(other("HTTP header too large"));
         }
-        let n = s.read(&mut tmp).await?;
+        scan_from = buf.len().saturating_sub(3);
+        let chunk = remaining.min(tmp.len());
+        let n = s.read(&mut tmp[..chunk]).await?;
         if n == 0 {
-            return Ok(());
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         buf.extend_from_slice(&tmp[..n]);
     };
+    Ok((buf, head_end))
+}
+
+async fn http(mut s: TcpStream, first: u8, routing: &Routing, stats: &Arc<Stats>, process: Option<&str>, deadline: tokio::time::Instant, password: Option<&str>) -> io::Result<()> {
+    let (buf, head_end) = tokio::time::timeout_at(deadline, http_head(&mut s, first)).await??;
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     let rest = buf[head_end..].to_vec();
     let mut lines = head.split("\r\n");
     let req_line = lines.next().unwrap_or("");
+    if let Some(password) = password {
+        let valid = lines.clone().any(|line| {
+            let Some((name, value)) = line.split_once(':') else { return false };
+            let Some((scheme, value)) = value.trim().split_once(' ') else { return false };
+            if !name.eq_ignore_ascii_case("Proxy-Authorization") || !scheme.eq_ignore_ascii_case("Basic") {
+                return false;
+            }
+            crate::b64::decode(value.trim()).is_some_and(|decoded| {
+                decoded.strip_prefix(b"mosaic:") == Some(password.as_bytes())
+            })
+        });
+        if !valid {
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Mosaic\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
@@ -518,12 +591,13 @@ async fn http(mut s: TcpStream, first: u8, routing: &Routing, stats: &Arc<Stats>
         let (host, port) = split_hp(&target, 443)?;
         match connect_target(&host, port, process, routing, stats).await {
             Ok((mut up, conn)) => {
+                let _tracked = stats.track(&conn);
                 s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
                 if !rest.is_empty() {
                     up.write_all(&rest).await?;
                     stats.add(&conn, rest.len() as u64, true);
                 }
-                relay(s, up, conn, stats.clone()).await
+                relay(s, up, conn.clone(), stats.clone()).await
             }
             Err(e) => {
                 let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -560,10 +634,11 @@ async fn http(mut s: TcpStream, first: u8, routing: &Routing, stats: &Arc<Stats>
         new_head.push_str("Connection: close\r\n\r\n");
         match connect_target(&host, port, process, routing, stats).await {
             Ok((mut up, conn)) => {
+                let _tracked = stats.track(&conn);
                 up.write_all(new_head.as_bytes()).await?;
                 up.write_all(&rest).await?;
                 stats.add(&conn, (new_head.len() + rest.len()) as u64, true);
-                relay(s, up, conn, stats.clone()).await
+                relay(s, up, conn.clone(), stats.clone()).await
             }
             Err(e) => {
                 let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -645,6 +720,7 @@ pub async fn relay<S>(client: S, up: TcpStream, conn: Arc<ConnEntry>, stats: Arc
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _tracked = stats.track(&conn);
     let (cr, cw) = tokio::io::split(client);
     let (ur, uw) = up.into_split();
     let act = Arc::new(Activity::new());
@@ -914,6 +990,60 @@ pub(crate) fn client_hello(host: &str, rnd: [u8; 32]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::model::RuleKind;
+
+    #[tokio::test]
+    async fn stop_closes_accepted_clients_and_direct_connections() {
+        timeout(Duration::from_secs(5), async {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stats = Arc::new(Stats::default());
+            let hub = Hub::start(0, None, Routing::basic(Vec::new(), "direct"), stats.clone(), Arc::new(LogBuf::new(20))).await.unwrap();
+            let mut idle = TcpStream::connect(("127.0.0.1", hub.port)).await.unwrap();
+            let mut client = TcpStream::connect(("127.0.0.1", hub.port)).await.unwrap();
+            client.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\n", target.local_addr().unwrap()).as_bytes()).await.unwrap();
+            let (mut upstream, _) = target.accept().await.unwrap();
+            let mut response = [0u8; 39];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            assert_eq!(stats.active_count(), 1);
+
+            hub.stop().await;
+
+            let mut buf = [0];
+            assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+            assert_eq!(upstream.read(&mut buf).await.unwrap(), 0);
+            let closed = idle.read(&mut buf).await;
+            assert!(matches!(closed, Ok(0)) || closed.is_err());
+            assert_eq!(stats.active_count(), 0);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lan_clients_must_authenticate() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let routing = Arc::new(RwLock::new(Arc::new(Routing::basic(Vec::new(), "block"))));
+            let server = tokio::spawn(async move {
+                let stats = Arc::new(Stats::default());
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    assert!(handle(socket, routing.clone(), stats.clone(), Some("test-password-123")).await.is_err());
+                }
+            });
+            let mut http = TcpStream::connect(addr).await.unwrap();
+            http.write_all(b"CONNECT example.invalid:443 HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut response = Vec::new();
+            http.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 407 "));
+
+            let mut socks = TcpStream::connect(addr).await.unwrap();
+            socks.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0; 2];
+            socks.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 255]);
+            server.await.unwrap();
+        }).await.unwrap();
+    }
 
     #[test]
     fn hello_is_well_formed() {

@@ -462,6 +462,7 @@ pub struct Settings {
     pub startup_mode: StartupMode,
     /// Listen on all interfaces so other devices in the LAN can use the proxy.
     pub allow_lan: bool,
+    pub lan_password: String,
     /// Smart Connect: keep the fastest working node selected automatically.
     pub smart_connect: bool,
     /// Refresh subscriptions every N hours (0 = only manually).
@@ -493,7 +494,7 @@ impl Default for Settings {
             user_agent: "Mosaic/0.1 (v2rayN-compatible)".into(),
             direct_dns: "8.8.8.8".into(),
             domain_strategy: DomainStrategy::AsIs,
-            tun_stack: TunStack::Singbox,
+            tun_stack: if cfg!(target_os = "linux") { TunStack::Native } else { TunStack::Singbox },
             ui_language: "auto".into(),
             dns_leak_protection: true,
             remote_dns: "1.1.1.1".into(),
@@ -503,6 +504,7 @@ impl Default for Settings {
             auto_connect: false,
             startup_mode: StartupMode::Last,
             allow_lan: false,
+            lan_password: String::new(),
             smart_connect: false,
             sub_update_hours: 12,
             check_updates: true,

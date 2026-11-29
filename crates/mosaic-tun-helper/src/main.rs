@@ -1,7 +1,6 @@
 //! mosaic-tun-helper: creates and configures the TUN interface for Mosaic's own
-//! TUN stack on Linux. Mosaic runs it from a copy that carries `cap_net_admin`
-//! (one password prompt, like the sing-box adapter), so Mosaic itself never runs
-//! as root.
+//! TUN stack on Linux. The system-installed helper carries `cap_net_admin`.
+//! The Mosaic desktop app runs with the user’s normal permissions.
 //!
 //!   1. creates a *persistent* TUN interface owned by the user, so the unprivileged
 //!      Mosaic process can attach to it (TUNSETIFF on an interface you own needs no rights);
@@ -13,9 +12,9 @@
 //!      * `hold` — exits and leaves the interface and its routes (Mosaic reconnects; the
 //!        next helper takes the interface over, so traffic never leaves the tunnel);
 //!      * stdin closed without a word (Mosaic crashed): with the kill switch on, the
-//!        interface stays and swallows all traffic — nothing leaks; otherwise it is removed.
+//!        interface and independent IPv4/IPv6 fallback routes stay; otherwise they are removed.
 //!
-//!   `clean` removes a left-over interface (the user lifts the kill switch).
+//!   `clean-v2` removes a left-over interface (the user lifts the kill switch).
 //!
 //! Protocol on stdout: `created`, then `ready`, or `error: …`; `warn: …` lines are logged.
 //!
@@ -37,10 +36,16 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::io::{BufRead, Write};
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const TUN_NAME: &str = "Mosaic";
+    const GUARD_PROTO: &str = "242";
+    const GUARD_METRIC: &str = "42760";
+    const BYPASS_PROTO: &str = "243";
+    const BYPASS_METRIC: &str = "42759";
+    const GUARD_ROUTES: &[(&str, &str)] = &[("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")];
 
     const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
     const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
@@ -107,10 +112,10 @@ mod imp {
             return Err(format!("capset: {}", std::io::Error::last_os_error()));
         }
         for cap in [CAP_NET_ADMIN, CAP_NET_RAW] {
-            if data[0].permitted & (1 << cap) != 0 {
-                unsafe {
-                    libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
-                }
+            if data[0].permitted & (1 << cap) != 0
+                && unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) } != 0
+            {
+                return Err(format!("raise ambient capability: {}", std::io::Error::last_os_error()));
             }
         }
         Ok(())
@@ -133,17 +138,89 @@ mod imp {
         ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file())
     }
 
+    fn system_command(program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().current_dir("/");
+        command
+    }
+
     struct Ip(PathBuf);
 
     impl Ip {
         fn run(&self, args: &[&str]) -> Result<(), String> {
-            let out = Command::new(&self.0).args(args).output().map_err(|e| format!("ip: {e}"))?;
+            let out = system_command(&self.0).args(args).output().map_err(|e| format!("ip: {e}"))?;
             if out.status.success() {
                 Ok(())
             } else {
                 Err(format!("ip {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
             }
         }
+    }
+
+    fn install_guard(ip: &Ip) -> Result<(), String> {
+        for &(family, dst) in GUARD_ROUTES {
+            ip.run(&[family, "route", "replace", "blackhole", dst, "proto", GUARD_PROTO, "metric", GUARD_METRIC])?;
+        }
+        Ok(())
+    }
+
+    fn remove_guard(ip: &Ip) -> Result<(), String> {
+        for &(family, dst) in GUARD_ROUTES {
+            if let Err(e) = ip.run(&[family, "route", "del", "blackhole", dst, "proto", GUARD_PROTO, "metric", GUARD_METRIC]) {
+                let output = system_command(&ip.0).args([family, "route", "show", "exact", dst, "proto", GUARD_PROTO]).output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() || !output.stdout.is_empty() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn physical_route<'a>(phys: &'a str, gw: &'a str) -> Result<(&'a str, &'a str), String> {
+        if phys.is_empty() || phys.len() >= 16 || phys == TUN_NAME || phys == "lo"
+            || !phys.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || !Path::new("/sys/class/net").join(phys).exists()
+        {
+            return Err("invalid physical interface".into());
+        }
+        if gw != "-" && gw.parse::<Ipv4Addr>().is_err() {
+            return Err("invalid IPv4 gateway".into());
+        }
+        Ok((phys, gw))
+    }
+
+    fn set_bypass(ip: &Ip, phys: &str, gw: &str, bypass: &[Ipv4Addr]) -> Result<(), String> {
+        for address in bypass {
+            let dst = format!("{address}/32");
+            let mut args = vec!["-4", "route", "replace", &dst];
+            if gw != "-" {
+                args.extend(["via", gw]);
+            }
+            args.extend(["dev", phys, "proto", BYPASS_PROTO, "metric", BYPASS_METRIC]);
+            ip.run(&args)?;
+        }
+        Ok(())
+    }
+
+    fn ip_command() -> Result<Ip, String> {
+        raise_ambient()?;
+        let path = which("ip").ok_or("the `ip` command (iproute2) was not found")?;
+        Ok(Ip(path))
+    }
+
+    fn interface_exists() -> bool {
+        Path::new("/sys/class/net").join(TUN_NAME).exists()
+    }
+
+    fn check_owner() -> Result<(), String> {
+        let path = Path::new("/sys/class/net").join(TUN_NAME).join("owner");
+        let owner = std::fs::read_to_string(path).map_err(|e| format!("cannot check the Mosaic TUN owner: {e}"))?;
+        let uid = unsafe { libc::getuid() };
+        if uid != 0 && owner.trim().parse::<u32>() != Ok(uid) {
+            return Err("the Mosaic TUN belongs to another user".into());
+        }
+        Ok(())
     }
 
     fn say(line: &str) {
@@ -233,81 +310,78 @@ mod imp {
         }
     }
 
-    /// Arguments: run <uid> <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> [ks]
+    /// Arguments: run-v2 <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> [ks]
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.first().map(String::as_str) == Some("clean") {
-            std::process::exit(match clean() {
-                Ok(()) => 0,
-                Err(e) => {
-                    say(&format!("error: {e}"));
-                    1
-                }
-            });
+        if args.first().map(String::as_str) == Some("--protocol") {
+            println!("2");
+            return;
         }
-        if args.first().map(String::as_str) != Some("run") {
-            eprintln!("mosaic-tun-helper is started by Mosaic; it is not meant to be run by hand");
-            std::process::exit(2);
+        let result = match args.first().map(String::as_str) {
+            Some("clean-v2") if args.len() == 1 => clean(),
+            Some("bypass-v2") if args.len() == 4 => prepare_bypass(&args[1], &args[2], &args[3]),
+            Some("run-v2") => helper(&args[1..]),
+            _ => Err("mosaic-tun-helper is started by Mosaic".into()),
+        };
+        if let Err(e) = result {
+            say(&format!("error: {e}"));
+            std::process::exit(1);
         }
-        std::process::exit(helper_main(&args[1..]));
     }
 
-    fn helper_main(args: &[String]) -> i32 {
-        match helper(args) {
-            Ok(()) => 0,
-            Err(e) => {
-                say(&format!("error: {e}"));
-                1
-            }
-        }
+    fn prepare_bypass(phys: &str, gw: &str, bypass: &str) -> Result<(), String> {
+        check_owner()?;
+        let (phys, gw) = physical_route(phys, gw)?;
+        set_bypass(&ip_command()?, phys, gw, &split_list(bypass)?)
     }
 
     /// Lift the kill switch: remove the interface a crashed or held run left behind.
     fn clean() -> Result<(), String> {
-        raise_ambient()?;
-        let ip = Ip(which("ip").ok_or("the `ip` command (iproute2) was not found")?);
-        if Path::new("/sys/class/net").join(TUN_NAME).exists() {
+        let ip = ip_command()?;
+        if interface_exists() {
+            check_owner()?;
             ip.run(&["link", "del", TUN_NAME])?;
         }
+        remove_guard(&ip)?;
+        ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
         say("clean");
         Ok(())
     }
 
-    fn split_list(s: &str) -> Vec<String> {
-        s.split(',').map(str::trim).filter(|x| !x.is_empty() && *x != "-").map(String::from).collect()
+    fn split_list<T: std::str::FromStr>(s: &str) -> Result<Vec<T>, String> {
+        s.split(',').filter(|x| !x.is_empty() && *x != "-")
+            .map(|s| s.parse().map_err(|_| "invalid IP address".into())).collect()
     }
 
     fn helper(args: &[String]) -> Result<(), String> {
-        if args.len() < 6 {
-            return Err("usage: --tun-helper <uid> <if> <gw|-> <bypass> <dns> <ipv6>".into());
+        if !(5..=6).contains(&args.len()) {
+            return Err("usage: run-v2 <if> <gw|-> <bypass> <dns> <ipv6> [ks]".into());
         }
-        let uid: u32 = args[0].parse().map_err(|_| "bad uid")?;
-        let (phys, gw) = (args[1].clone(), args[2].clone());
-        let bypass = split_list(&args[3]);
-        let dns_routes = split_list(&args[4]);
-        let ipv6 = args[5] == "1";
-        let kill_switch = args.get(6).map(String::as_str) == Some("ks");
+        let uid = unsafe { libc::getuid() };
+        let (phys, gw) = physical_route(&args[0], &args[1])?;
+        let bypass = split_list::<Ipv4Addr>(&args[2])?;
+        let dns_routes = split_list::<IpAddr>(&args[3])?;
+        let ipv6 = args[4] == "1";
+        let kill_switch = args.get(5).map(String::as_str) == Some("ks");
 
-        raise_ambient()?;
-        let ip = Ip(which("ip").ok_or("the `ip` command (iproute2) was not found")?);
+        let ip = ip_command()?;
         let rx = events();
 
-        // An interface left by the previous run (a reconnect or the kill switch after a crash):
-        // take it over as it is, so traffic keeps going into it and never leaks. If that is not
-        // possible, start from scratch.
-        let exists = Path::new("/sys/class/net").join(TUN_NAME).exists();
-        if !(exists && create_persistent(TUN_NAME, uid).is_ok()) {
-            let _ = ip.run(&["link", "del", TUN_NAME]);
-            create_persistent(TUN_NAME, uid)?;
+        let exists = interface_exists();
+        if exists {
+            check_owner()?;
         }
-        let mut added: Vec<Vec<String>> = Vec::new();
-        let mut keep = false;
+        create_persistent(TUN_NAME, uid)?;
+        let mut keep = exists && kill_switch;
         let res = (|| -> Result<(), String> {
+            if kill_switch {
+                install_guard(&ip)?;
+            }
             let _ = ip.run(&["addr", "flush", "dev", TUN_NAME]);
             ip.run(&["addr", "add", "172.19.0.1/30", "dev", TUN_NAME])?;
             ip.run(&["link", "set", TUN_NAME, "mtu", "1500", "up"])?;
             if ipv6 {
-                let _ = ip.run(&["-6", "addr", "add", "fdfe:dcba:9876::1/126", "dev", TUN_NAME]);
+                ip.run(&["-6", "addr", "add", "fdfe:dcba:9876::1/126", "dev", TUN_NAME])?;
             }
             say("created");
             // Wait for Mosaic to attach to the interface.
@@ -316,23 +390,12 @@ mod imp {
                 Ok(Event::Signal(sig)) => return Err(format!("stopped by {} while starting", signal_name(sig))),
                 _ => return Err("Mosaic did not attach to the interface".into()),
             }
-            for b in &bypass {
-                let dst = format!("{b}/32");
-                let mut r = vec!["route".to_string(), "replace".into(), dst.clone()];
-                if gw != "-" {
-                    r.extend(["via".into(), gw.clone()]);
-                }
-                r.extend(["dev".into(), phys.clone()]);
-                let args: Vec<&str> = r.iter().map(String::as_str).collect();
-                match ip.run(&args) {
-                    Ok(()) => added.push(vec!["route".into(), "del".into(), dst, "dev".into(), phys.clone()]),
-                    Err(e) => say(&format!("warn: {e}")),
-                }
-            }
+            set_bypass(&ip, phys, gw, &bypass)?;
             // DNS servers in the local network would otherwise be reached directly (on-link route).
             for d in &dns_routes {
-                let dst = format!("{d}/32");
-                if let Err(e) = ip.run(&["route", "replace", &dst, "dev", TUN_NAME]) {
+                let (family, prefix) = if d.is_ipv4() { ("-4", 32) } else { ("-6", 128) };
+                let dst = format!("{d}/{prefix}");
+                if let Err(e) = ip.run(&[family, "route", "replace", &dst, "dev", TUN_NAME]) {
                     say(&format!("warn: {e}"));
                 }
             }
@@ -341,23 +404,24 @@ mod imp {
             }
             if ipv6 {
                 for half in ["::/1", "8000::/1"] {
-                    if let Err(e) = ip.run(&["-6", "route", "replace", half, "dev", TUN_NAME]) {
-                        say(&format!("warn: {e}"));
-                    }
+                    ip.run(&["-6", "route", "replace", half, "dev", TUN_NAME])?;
                 }
             }
             // systemd-resolved: send all names to the tunnel (the "~." routing domain makes this
             // link the only one used). With CAP_NET_ADMIN no password is asked.
             if let Some(rc) = which("resolvectl") {
-                let ok = Command::new(&rc).args(["dns", TUN_NAME, "172.19.0.2"]).status().map(|s| s.success()).unwrap_or(false);
+                let ok = system_command(&rc).args(["dns", TUN_NAME, "172.19.0.2"]).status().map(|s| s.success()).unwrap_or(false);
                 if ok {
-                    let _ = Command::new(&rc).args(["domain", TUN_NAME, "~."]).status();
-                    let _ = Command::new(&rc).args(["default-route", TUN_NAME, "true"]).status();
-                    let _ = Command::new(&rc).args(["flush-caches"]).status();
+                    let _ = system_command(&rc).args(["domain", TUN_NAME, "~."]).status();
+                    let _ = system_command(&rc).args(["default-route", TUN_NAME, "true"]).status();
+                    let _ = system_command(&rc).args(["flush-caches"]).status();
                 }
             }
+            if !kill_switch && exists {
+                remove_guard(&ip)?;
+            }
             if kill_switch {
-                say("kill switch on: if Mosaic stops unexpectedly, traffic stays blocked");
+                say("kill switch on: fallback blackhole routes are installed");
             }
             say("ready");
             log("info", &format!("tunnel up (pid {}, kill switch {})", std::process::id(), if kill_switch { "on" } else { "off" }));
@@ -365,7 +429,7 @@ mod imp {
             // killed), or someone stops the helper itself.
             let gone = |why: &str| {
                 if kill_switch {
-                    log("warn", &format!("{why} — kill switch on: the interface and its routes stay, all traffic is blocked until Mosaic connects again or “Unblock” is pressed"));
+                    log("warn", &format!("{why} — kill switch on: the interface and fallback routes stay, default-route traffic is blocked until Mosaic connects again or “Unblock” is pressed"));
                 } else {
                     log("info", &format!("{why} — kill switch off: removing the interface, traffic goes direct again"));
                 }
@@ -374,6 +438,7 @@ mod imp {
                 match rx.recv() {
                     Ok(Event::Line(l)) if l == "stop" => {
                         log("info", "Mosaic disconnected: removing the interface");
+                        keep = false;
                         break;
                     }
                     Ok(Event::Line(l)) if l == "hold" => {
@@ -396,19 +461,14 @@ mod imp {
             }
             Ok(())
         })();
-        if keep && res.is_ok() {
+        if keep {
             // The interface and its routes stay: all traffic goes into a tunnel nobody reads.
-            return Ok(());
+            return res;
         }
-        for r in &added {
-            let args: Vec<&str> = r.iter().map(String::as_str).collect();
-            let _ = ip.run(&args);
-        }
-        // Routes on the interface and its resolved settings go away with it.
-        match ip.run(&["link", "del", TUN_NAME]) {
-            Ok(()) => log("info", "interface removed"),
-            Err(e) => log("error", &format!("could not remove the interface: {e}")),
-        }
+        ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
+        ip.run(&["link", "del", TUN_NAME])?;
+        remove_guard(&ip)?;
+        log("info", "interface removed");
         if let Err(e) = &res {
             log("error", e);
         }

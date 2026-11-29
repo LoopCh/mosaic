@@ -37,8 +37,7 @@ and a status you can trust — on Windows, Linux and Android.
   new ones follow the new rule. Nothing restarts, the internet never drops.
 - **A status that does not lie.** Mosaic checks the node *before* it switches your system over, keeps checking it while
   connected, and shows clearly when the server stops answering — instead of a green “Connected” over a dead tunnel.
-- **No leaks.** TUN with DNS leak protection, WebRTC leak protection and an optional kill switch that blocks traffic
-  if the tunnel drops.
+- **TUN traffic protection.** System DNS verification, WebRTC leak protection and an optional kill switch are available depending on the platform and stack.
 - **Made to be understood.** Every connection shows the app, the rule that matched and the node it went through.
   When something breaks, one click produces an anonymised diagnostic report.
 
@@ -75,7 +74,7 @@ and a status you can trust — on Windows, Linux and Android.
 |---|---|---|
 | **System proxy** | Browsers and apps that follow the system proxy settings | Everyday browsing; no admin rights needed |
 | **Proxy** | Only apps you point at `127.0.0.1:7890` (SOCKS5 + HTTP) | Selected apps, or sharing the proxy with your LAN |
-| **TUN / VPN** | All traffic of all apps, games included | Full protection: DNS and WebRTC leak protection, kill switch |
+| **TUN / VPN** | System-wide routing, including games | DNS and WebRTC leak protection and a kill switch on supported platforms |
 
 ## Features
 
@@ -123,15 +122,16 @@ clipboard or a QR code, a Quick Settings tile, connect on boot and the system's 
   active one fails or a clearly faster one appears.
 - **Honest connect** — the node is tested through its engine before the system is switched; if it does not answer,
   Mosaic does not connect (or, with Smart Connect, takes the fastest node that does).
-- **Kill switch** (TUN) — Windows: persistent firewall filters; Linux (own TUN stack): the tunnel interface stays and
-  swallows traffic; Android: the system's “Block connections without VPN”.
-- **DNS leak protection** (Windows TUN) — DNS outside the tunnel is blocked; Mosaic refuses to connect if it cannot verify it.
+- **Kill switch** (TUN) — Windows uses persistent firewall filters. On Linux with Mosaic TUN, IPv4 and
+  IPv6 fallback routes block default-route traffic if the interface is lost. More specific routes,
+  including node exceptions, keep their priority. Android uses “Block connections without VPN”.
+- **DNS verification** in TUN on Windows and Linux checks the system resolver before reporting a connection. Windows also applies WFP filters for DNS.
 - **WebRTC leak protection** — STUN requests always go through the node, even for sites with a *Direct* rule.
 - **Two TUN stacks** — Mosaic's own, written in Rust (always on Android), or the sing-box TUN adapter.
 - **Subscriptions** refresh on a schedule; titles, traffic and expiry come from the provider's headers.
 - **Engine updates** from GitHub with SHA-256 verification and automatic rollback.
 - **Tray** with node switching; the icon is grey when off, amber when the server does not answer, colourful when connected.
-- **LAN sharing** of the local proxy, autostart, start minimised, interface in English and Russian.
+- **Password-protected LAN sharing** of the local proxy, autostart, start minimised, interface in English and Russian.
 - **CLI** (`mosaic-cli`) for servers and scripts.
 
 </details>

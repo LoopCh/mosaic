@@ -396,7 +396,7 @@ pub fn killswitch_install(tun_ifindex: Option<u32>, apps: &[PathBuf]) -> Result<
     let mut luid: u64 = 0;
     if let Some(idx) = tun_ifindex {
         if unsafe { ConvertInterfaceIndexToLuid(idx, &mut luid) } != 0 {
-            luid = 0;
+            return Err("could not resolve the TUN interface LUID".into());
         }
     }
     let e = open_persistent()?;
@@ -502,7 +502,7 @@ pub fn killswitch_install(tun_ifindex: Option<u32>, apps: &[PathBuf]) -> Result<
 pub fn interface_index(alias: &str) -> Result<u32, String> {
     use std::os::windows::process::CommandExt;
     let script = format!("(Get-NetAdapter -Name '{alias}' -ErrorAction Stop).ifIndex");
-    let out = std::process::Command::new("powershell")
+    let out = crate::sys::powershell()
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(0x0800_0000)
         .output()

@@ -304,7 +304,7 @@ function needsRestart(a, b) {
   if (!snap.status.connected) return false;
   if (isAndroid()) return true; // the VPN service reconnects on every change
   return a.mode !== b.mode || a.listen_port !== b.listen_port || a.block_quic !== b.block_quic || a.tun_stack !== b.tun_stack || !!a.kill_switch !== !!b.kill_switch
-    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan
+    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan || a.lan_password !== b.lan_password
     || (b.mode === 'tun' && b.tun_stack === 'singbox' && a.remote_dns !== b.remote_dns);
 }
 
@@ -406,7 +406,7 @@ function renderLive() {
 function viaText(st) {
   return st.tun && isAndroid() ? t('hero.viaVpn')
     : st.tun
-    ? (st.tun_stack === 'native' ? t('hero.viaTunNative') : t('hero.viaTun')) + (snap.platform === 'windows' ? ' · ' + (st.dns_protected ? t('hero.dnsOk') : t('hero.dnsOff')) : '')
+    ? (st.tun_stack === 'native' ? t('hero.viaTunNative') : t('hero.viaTun')) + (['windows', 'linux'].includes(snap.platform) ? ' · ' + (st.dns_protected ? t('hero.dnsOk') : t('hero.dnsOff')) : '')
     : st.system_proxy ? t('hero.viaProxy', st.listen_port)
     : t('hero.viaPort', (st.lan ? (snap.lan_ip || t('hero.lanAddr')) : '127.0.0.1') + ':' + st.listen_port);
 }
@@ -1815,6 +1815,7 @@ function renderSettings() {
   $('#set-iprule').value = s.ip_rule_dns || 'remote';
   $('#set-startup').value = s.startup_mode || 'last';
   $('#set-lan').checked = !!s.allow_lan;
+  $('#set-lan-password').value = s.lan_password || '';
   $('#set-subs').value = String(s.sub_update_hours ?? 12);
   $('#set-updates').checked = s.check_updates !== false;
   $('#set-version').textContent = t('set.updates.t', snap.version || '');
@@ -1845,6 +1846,7 @@ $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, a
     ip_rule_dns: $('#set-iprule').value,
     startup_mode: $('#set-startup').value,
     allow_lan: $('#set-lan').checked,
+    lan_password: $('#set-lan-password').value,
     sub_update_hours: parseInt($('#set-subs').value, 10) || 0,
     check_updates: $('#set-updates').checked,
     test_url: $('#set-testurl').value.trim(),

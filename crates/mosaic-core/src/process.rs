@@ -47,6 +47,12 @@ impl EngineProcess {
         {
             // CREATE_NO_WINDOW: no console flashing for engine processes.
             cmd.creation_flags(0x0800_0000);
+            if crate::sys::is_admin() {
+                cmd.env_clear();
+                if let Some(root) = crate::sys::system_command("reg").parent().and_then(Path::parent) {
+                    cmd.env("SystemRoot", root);
+                }
+            }
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
         let tag = Self::tag(kind, role);

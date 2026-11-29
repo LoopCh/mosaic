@@ -48,7 +48,34 @@ cargo run --release -p mosaic
 ```
 
 Packages (`.deb`, `.rpm`, AppImage): `cd app/src-tauri && npx @tauri-apps/cli@2 build`.
-TUN asks for the password once to give the TUN helper `cap_net_admin`; Mosaic itself never runs as root.
+### TUN permissions
+
+The Linux package installs `mosaic-tun-helper` in a system directory. For a source build or AppImage,
+install the matching helper from a trusted build before using Mosaic TUN.
+
+```sh
+cargo build --release -p mosaic-tun-helper
+sudo install -D -o root -g root -m 0755 target/release/mosaic-tun-helper /usr/local/libexec/mosaic/mosaic-tun-helper
+```
+
+Run Mosaic as a regular user. The first connection can request permission through `pkexec` to grant
+the system helper `cap_net_admin`. Administrators of shared systems can restrict who can execute
+the helper through its group and file permissions. For DNS setup, Mosaic verifies the system
+resolver before reporting a protected connection.
+
+To use the optional sing-box TUN adapter on Linux, the administrator must install a trusted
+sing-box binary at `/usr/local/libexec/mosaic/sing-box-tun` and explicitly grant its network
+capabilities to the users authorized to run it. The administrator also controls the adapter's
+access to systemd-resolved. Ordinary proxy engines continue to run from the user profile.
+
+Upgrades from older Linux releases may leave the Mosaic-generated policy at
+`/etc/polkit-1/rules.d/49-mosaic.rules` and file capabilities on `mosaic-tun-helper` and
+`sing-box-tun` in the old profile's `bin` directory. Check that they belong to the old installation
+before removing the rule and the old capabilities.
+
+On Windows, install the NSIS package in `Program Files\Mosaic` to use TUN and elevated autostart.
+An administrator session loads bundled engines and Wintun from that installation only. Download
+and start app updates from an ordinary Mosaic session.
 
 ## Android
 

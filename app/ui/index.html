@@ -18,14 +18,19 @@
       </svg>
       <span>Mosaic</span>
     </div>
-    <nav class="nav">
-      <button data-view="home" class="active"><svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg><span data-i18n="nav.home"></span></button>
+    <nav class="nav" data-i18n-aria="nav.label">
+      <button data-view="home" class="active" aria-current="page"><svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg><span data-i18n="nav.home"></span></button>
       <button data-view="nodes"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/></svg><span data-i18n="nav.nodes"></span></button>
       <button data-view="rules"><svg viewBox="0 0 24 24"><path d="M4 6h10M4 12h16M4 18h7"/><circle cx="18" cy="6" r="2"/><circle cx="15" cy="18" r="2"/></svg><span data-i18n="nav.rules"></span></button>
-      <button data-view="conns"><svg viewBox="0 0 24 24"><path d="M4 7h12l-3-3M20 17H8l3 3"/></svg><span data-i18n="nav.conns"></span></button>
-      <button data-view="engines"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg><span data-i18n="nav.engines"></span></button>
-      <button data-view="logs"><svg viewBox="0 0 24 24"><path d="M5 5h14M5 10h14M5 15h9M5 20h6"/></svg><span data-i18n="nav.logs"></span></button>
-      <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span data-i18n="nav.settings"></span></button>
+      <button data-view="conns" data-i18n-aria="nav.conns"><svg viewBox="0 0 24 24"><path d="M4 7h12l-3-3M20 17H8l3 3"/></svg><span data-i18n-small="nav.connsShort" data-i18n="nav.conns"></span></button>
+      <button class="nav-more" id="nav-more" type="button" aria-controls="nav-secondary" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></svg><span data-i18n="nav.more"></span>
+      </button>
+      <div class="nav-secondary" id="nav-secondary">
+        <button data-view="engines"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg><span data-i18n="nav.engines"></span></button>
+        <button data-view="logs"><svg viewBox="0 0 24 24"><path d="M5 5h14M5 10h14M5 15h9M5 20h6"/></svg><span data-i18n="nav.logs"></span></button>
+        <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span data-i18n="nav.settings"></span></button>
+      </div>
     </nav>
     <div class="side-foot">
       <span class="dot" id="side-dot"></span>
@@ -146,35 +151,59 @@
 
     <!-- RULES -->
     <section class="view" id="view-rules">
-      <header class="view-head">
-        <h1 data-i18n="nav.rules"></h1>
-        <div class="actions">
-          <button class="btn" id="preset-country" data-i18n="rules.presetCountry"></button>
-          <button class="btn" data-preset="ads" data-i18n="rules.presetAds"></button>
-          <button class="btn ghost" data-preset="reset" data-i18n="rules.reset"></button>
-          <button class="btn primary" id="rules-save" data-i18n="rules.apply"></button>
+      <header class="view-head rules-head">
+        <div>
+          <h1 data-i18n="nav.rules"></h1>
+          <p class="muted small" data-i18n="rules.orderHint"></p>
         </div>
+        <button class="btn" type="button" id="rule-add" data-i18n="rules.add"></button>
       </header>
-      <p class="muted lead" data-i18n="rules.lead"></p>
-      <form class="card route-preview" id="route-preview">
-        <h2 data-i18n="routePreview.title"></h2>
-        <p class="muted small" data-i18n="routePreview.hint"></p>
-        <div class="route-preview-fields">
-          <label for="route-preview-host"><span data-i18n="routePreview.host"></span>
-            <input id="route-preview-host" placeholder="example.com" required maxlength="255" />
-          </label>
-          <label for="route-preview-port"><span data-i18n="routePreview.port"></span>
-            <input id="route-preview-port" type="number" min="1" max="65535" step="1" value="443" required />
-          </label>
-          <label for="route-preview-app"><span data-i18n="routePreview.app"></span>
-            <input id="route-preview-app" data-i18n-ph="routePreview.optional" maxlength="255" />
-          </label>
-          <button class="btn" type="submit" data-i18n="routePreview.check"></button>
-        </div>
-        <div id="route-preview-result" class="route-preview-result" role="status" aria-live="polite"></div>
-      </form>
-      <details class="card rule-profile">
-        <summary data-i18n="ruleProfile.title"></summary>
+      <div class="rules-toolbar">
+        <button class="btn ghost" type="button" id="rules-preview-toggle" aria-controls="rules-preview-panel" aria-expanded="false" data-i18n="routePreview.title"></button>
+        <button class="btn ghost" type="button" id="rules-profile-toggle" aria-controls="rules-profile-panel" aria-expanded="false" data-i18n="ruleProfile.short" data-i18n-aria="ruleProfile.title"></button>
+        <details class="rule-presets">
+          <summary class="btn ghost" data-i18n="rules.presets"></summary>
+          <div class="card rules-preset-menu">
+            <button class="btn ghost" type="button" id="preset-country" data-i18n="rules.presetCountry"></button>
+            <button class="btn ghost" type="button" data-preset="ads" data-i18n="rules.presetAds"></button>
+            <button class="btn ghost" type="button" data-preset="reset" data-i18n="rules.defaults"></button>
+          </div>
+        </details>
+      </div>
+      <div class="rules-commit" id="rules-commit">
+        <div class="rules-draft-status small" role="status" id="rules-draft-status"></div>
+        <button class="btn ghost hidden" type="button" id="rules-discard" data-i18n="rules.discard"></button>
+        <button class="btn primary" type="button" id="rules-save" data-i18n="rules.apply" disabled></button>
+      </div>
+      <section class="card route-preview hidden" id="rules-preview-panel">
+        <form id="route-preview">
+          <p class="muted small" data-i18n="routePreview.hint"></p>
+          <div class="route-preview-fields">
+            <label for="route-preview-host"><span data-i18n="routePreview.host"></span>
+              <input id="route-preview-host" placeholder="example.com" required maxlength="255" />
+            </label>
+            <label for="route-preview-port"><span data-i18n="routePreview.port"></span>
+              <input id="route-preview-port" type="number" min="1" max="65535" step="1" value="443" required />
+            </label>
+            <label for="route-preview-app"><span data-i18n="routePreview.app"></span>
+              <input id="route-preview-app" data-i18n-ph="routePreview.optional" maxlength="255" />
+            </label>
+            <button class="btn" type="submit" data-i18n="routePreview.check"></button>
+          </div>
+          <div class="route-preview-compare">
+            <div class="route-preview-outcome hidden" id="route-preview-live-card">
+              <div class="muted small" data-i18n="routePreview.live"></div>
+              <div id="route-preview-live"></div>
+            </div>
+            <div class="route-preview-outcome hidden" id="route-preview-result-card">
+              <div class="muted small" data-i18n="routePreview.draft"></div>
+              <div id="route-preview-result" class="route-preview-result" role="status"></div>
+              <button class="btn ghost small hidden" type="button" id="route-preview-jump"></button>
+            </div>
+          </div>
+        </form>
+      </section>
+      <section class="card rule-profile hidden" id="rules-profile-panel">
         <p class="muted small" data-i18n="ruleProfile.hint"></p>
         <label class="small" for="rule-profile-json" data-i18n="ruleProfile.json"></label>
         <textarea id="rule-profile-json" rows="5" spellcheck="false" autocapitalize="off"></textarea>
@@ -183,7 +212,7 @@
           <button class="btn" type="button" id="rule-profile-load" data-i18n="ruleProfile.load"></button>
         </div>
         <div class="small rule-profile-status" id="rule-profile-status" role="status"></div>
-      </details>
+      </section>
       <div class="small rules-target-warning hidden" id="rules-target-warning" role="status"></div>
       <div class="card country hidden" id="country-panel">
         <span data-i18n="rules.countryLabel"></span>
@@ -193,8 +222,7 @@
       </div>
       <div class="rules" id="rules"></div>
       <div class="row">
-        <button class="btn ghost" id="rule-add" data-i18n="rules.add"></button>
-        <div class="final"><span data-i18n="rules.final"></span> <select id="final-target"></select></div>
+        <div class="final"><label for="final-target" data-i18n="rules.final"></label> <select id="final-target"></select></div>
       </div>
       <div class="geo-status muted small" id="geo-status"></div>
     </section>

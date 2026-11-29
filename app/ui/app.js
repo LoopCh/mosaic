@@ -37,6 +37,8 @@ function t(key, ...args) {
 function applyI18n() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.textContent = t((isAndroid() && el.dataset.i18nAndroid) || el.dataset.i18n); });
+  $$('[data-i18n-aria]').forEach((el) => el.setAttribute('aria-label', t(el.dataset.i18nAria)));
+  updateNavLabels();
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); });
   try { fillConnSort(); } catch { /* connections code not initialised yet */ }
@@ -122,7 +124,46 @@ const traffic = { up: [], down: [] };
 let last = null;
 
 // ------------------------------------------------------------------ navigation
-$$('.nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+const compactNav = window.matchMedia('(max-width: 760px)');
+const navMore = $('#nav-more');
+const secondaryNav = $('#nav-secondary');
+
+function updateNavLabels() {
+  $$('[data-i18n-small]').forEach((label) => {
+    label.textContent = t(compactNav.matches ? label.dataset.i18nSmall : label.dataset.i18n);
+  });
+}
+
+function setNavExpanded(expanded, { returnFocus = false } = {}) {
+  secondaryNav.classList.toggle('open', expanded);
+  navMore.setAttribute('aria-expanded', String(expanded));
+  if (returnFocus) navMore.focus();
+}
+
+$$('.nav [data-view]').forEach(button => button.addEventListener('click', () => {
+  const fromPopup = compactNav.matches && secondaryNav.contains(button);
+  show(button.dataset.view);
+  if (fromPopup) navMore.focus();
+}));
+navMore.addEventListener('click', () => {
+  const opening = navMore.getAttribute('aria-expanded') === 'false';
+  setNavExpanded(opening);
+  if (opening) ($('[aria-current="page"]', secondaryNav) || $('button', secondaryNav)).focus();
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!event.target.closest('.nav') && navMore.getAttribute('aria-expanded') === 'true') setNavExpanded(false);
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && navMore.getAttribute('aria-expanded') === 'true') {
+    setNavExpanded(false, { returnFocus: true });
+  }
+});
+function onNavLayoutChange() {
+  setNavExpanded(false);
+  updateNavLabels();
+}
+if (compactNav.addEventListener) compactNav.addEventListener('change', onNavLayoutChange);
+else compactNav.addListener(onNavLayoutChange);
 // The window is destroyed when it goes to the tray and built again when opened: come back to
 // the same screen if it was closed recently (a fresh start opens Home).
 function saveView() { try { localStorage.setItem('mosaic.view', JSON.stringify({ v: view, at: Date.now() })); } catch {} }
@@ -139,11 +180,20 @@ function restoreView() {
 }
 
 function show(v) {
+  const switching = view !== v;
   view = v;
   saveView();
-  $$('.nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  setNavExpanded(false);
+  $$('.nav [data-view]').forEach((button) => {
+    const current = button.dataset.view === v;
+    button.classList.toggle('active', current);
+    if (current) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  navMore.classList.toggle('active', Boolean($('[aria-current="page"]', secondaryNav)));
+  if (switching) $('main').scrollTop = 0;
   $$('.view').forEach((s) => s.classList.toggle('active', s.id === 'view-' + v));
-  if (v === 'rules') { rulesDraft = null; renderRules(); }
+  if (v === 'rules') renderRules();
   if (v === 'settings') renderSettings();
   if (v === 'nodes') { nodesKey = ''; renderNodes(); }
   if (v === 'engines') { renderEngines(); if (!Object.keys(versions).length) loadEngineVersions().catch(() => {}); }
@@ -233,7 +283,10 @@ try {
 async function tickView() {
   if (!appVisible) return;
   try {
-    if (view === 'conns') renderConns(await invoke('connections'));
+    if (view === 'conns') {
+      const rows = await invoke('connections');
+      if (view === 'conns' && !$('#conn-table tbody').contains(document.activeElement)) renderConns(rows);
+    }
     if (view === 'logs') await pollLogs();
   } catch (e) { console.error(e); }
 }
@@ -1156,6 +1209,50 @@ function decodeRoutingProfile(text) {
   return { rules, final: profile.final_target };
 }
 
+function copySavedRules() {
+  return { rules: snap.rules.map(rule => ({ ...rule })), final: snap.settings.final_target };
+}
+
+function rulesSignature(draft) {
+  return JSON.stringify([draft.final, draft.rules.map(({ kind, value, target, enabled }) =>
+    [kind, value.trim(), target, enabled])]);
+}
+
+let rulesSaving = false;
+function updateRuleControls() {
+  const dirty = rulesSignature(rulesDraft) !== rulesSignature(copySavedRules());
+  const incomplete = rulesDraft.rules.some(rule => !rule.value.trim());
+  const status = $('#rules-draft-status');
+  const message = t(rulesSaving ? 'rules.saving' : dirty
+    ? (incomplete ? 'rules.incomplete' : 'rules.unsaved') : 'rules.upToDate');
+  if (status.textContent !== message) status.textContent = message;
+  status.classList.toggle('dirty', dirty && !rulesSaving);
+  $('#rules-commit').classList.toggle('dirty', dirty);
+  $('#rules-save').disabled = rulesSaving || !dirty || incomplete;
+  const discard = $('#rules-discard');
+  discard.classList.toggle('hidden', !dirty);
+  discard.disabled = rulesSaving;
+  updateMissingRuleTargets();
+}
+
+const ruleTools = {
+  preview: { panel: $('#rules-preview-panel'), button: $('#rules-preview-toggle') },
+  profile: { panel: $('#rules-profile-panel'), button: $('#rules-profile-toggle') },
+};
+function setRuleTool(name) {
+  for (const [key, tool] of Object.entries(ruleTools)) {
+    tool.panel.classList.toggle('hidden', key !== name);
+    tool.button.setAttribute('aria-expanded', String(key === name));
+  }
+}
+for (const [name, tool] of Object.entries(ruleTools)) {
+  tool.button.addEventListener('click', () => {
+    const opening = tool.panel.classList.contains('hidden');
+    setRuleTool(opening ? name : null);
+    if (opening) $('input, textarea', tool.panel).focus();
+  });
+}
+
 function rulesToApply() {
   return rulesDraft.rules.map(({ kind, value, target, enabled }) =>
     ({ kind, value: value.trim(), target, enabled })).filter(rule => rule.value);
@@ -1208,13 +1305,26 @@ $('#rule-profile-load').addEventListener('click', () => {
 });
 
 let previewRevision = 0;
+let previewRuleIndex = null;
 function clearRoutePreview() {
   previewRevision++;
   $('#route-preview-result').replaceChildren();
+  $('#route-preview-result-card').classList.add('hidden');
+  $('#route-preview-jump').classList.add('hidden');
+  $('#rules .rule.preview-match')?.classList.remove('preview-match');
+  previewRuleIndex = null;
 }
 
 const previewForm = $('#route-preview');
-previewForm.addEventListener('input', clearRoutePreview);
+$('#route-preview-jump').addEventListener('click', () => {
+  if (previewRuleIndex === null) return;
+  focusRule(previewRuleIndex, '.r-val');
+});
+previewForm.addEventListener('input', () => {
+  clearRoutePreview();
+  $('#route-preview-live-card').classList.add('hidden');
+  $('#route-preview-live').replaceChildren();
+});
 $('#rules').addEventListener('input', clearRoutePreview);
 $('#rules').addEventListener('change', clearRoutePreview);
 $('#final-target').addEventListener('change', clearRoutePreview);
@@ -1222,8 +1332,10 @@ previewForm.addEventListener('submit', (event) => {
   event.preventDefault();
   if (!rulesDraft) return;
 
-  const revision = ++previewRevision;
+  clearRoutePreview();
+  const revision = previewRevision;
   const result = $('#route-preview-result');
+  $('#route-preview-result-card').classList.remove('hidden');
   result.textContent = t('routePreview.running');
   const draft = rulesDraft.rules
     .map((rule, index) => ({ rule: { ...rule, value: rule.value.trim() }, index }))
@@ -1243,7 +1355,14 @@ previewForm.addEventListener('submit', (event) => {
       const matched = draft[outcome.rule_index];
       const source = matched
         ? t('routePreview.matched', matched.index + 1, t('kind.' + matched.rule.kind), matched.rule.value)
-        : t('rules.final');
+        : t('routePreview.final');
+      if (matched) {
+        previewRuleIndex = matched.index;
+        const jump = $('#route-preview-jump');
+        jump.textContent = t('routePreview.jump', matched.index + 1);
+        jump.classList.remove('hidden');
+        $(`#rules [data-i="${matched.index}"]`)?.classList.add('preview-match');
+      }
       const outbound = outcome.outbound === 'node'
         ? t('target.node', outcome.node + ' · ' + engineName(outcome.engine))
         : t(outcome.outbound === 'unavailable' ? 'routePreview.unavailable' : 'target.' + outcome.outbound);
@@ -1262,33 +1381,39 @@ previewForm.addEventListener('submit', (event) => {
 function renderRules() {
   if (!snap) return;
   clearRoutePreview();
-  if (!rulesDraft) rulesDraft = { rules: JSON.parse(JSON.stringify(snap.rules)), final: snap.settings.final_target };
+  if (!rulesDraft) rulesDraft = copySavedRules();
   $('#final-target').innerHTML = targetOptions(rulesDraft.final);
   $('#rules').innerHTML = rulesDraft.rules.map((r, i) => `
     <div class="rule ${r.enabled ? '' : 'off'}" data-i="${i}">
-      <input type="checkbox" class="r-on" ${r.enabled ? 'checked' : ''} title="${t('rules.on')}" />
-      <select class="r-kind">${KINDS.map((k) => `<option value="${k}" ${k === r.kind ? 'selected' : ''}>${t('kind.' + k)}</option>`).join('')}</select>
-      <input type="text" class="r-val" value="${esc(r.value)}" placeholder="${r.kind === 'process_name' ? t('rules.processPh') : t('rules.valuePh')}" />
-      <select class="r-target">${targetOptions(r.target)}</select>
-      <button class="icon-btn r-up" title="${t('rules.up')}">↑</button>
-      <button class="icon-btn r-down" title="${t('rules.down')}">↓</button>
-      <button class="icon-btn r-del" title="${t('rules.del')}">×</button>
+      <input type="checkbox" class="r-on" ${r.enabled ? 'checked' : ''} aria-label="${esc(t('rules.on'))}" />
+      <select class="r-kind" aria-label="${esc(t('rules.kind'))}">${KINDS.map((k) => `<option value="${k}" ${k === r.kind ? 'selected' : ''}>${t('kind.' + k)}</option>`).join('')}</select>
+      <input type="text" class="r-val" aria-label="${esc(t('rules.value'))}" value="${esc(r.value)}" placeholder="${r.kind === 'process_name' ? t('rules.processPh') : t('rules.valuePh')}" />
+      <select class="r-target" aria-label="${esc(t('conns.sendTo'))}">${targetOptions(r.target)}</select>
+      <button class="icon-btn r-up" title="${esc(t('rules.up'))}" aria-label="${esc(t('rules.up'))}" ${i === 0 ? 'disabled' : ''}>↑</button>
+      <button class="icon-btn r-down" title="${esc(t('rules.down'))}" aria-label="${esc(t('rules.down'))}" ${i === rulesDraft.rules.length - 1 ? 'disabled' : ''}>↓</button>
+      <button class="icon-btn r-del" title="${esc(t('rules.del'))}" aria-label="${esc(t('rules.del'))}">×</button>
     </div>`).join('') || `<div class="empty">${t('rules.empty')}</div>`;
 
   $$('#rules .rule').forEach((row) => {
     const i = +row.dataset.i;
     const r = rulesDraft.rules[i];
-    $('.r-on', row).onchange = (e) => { r.enabled = e.target.checked; row.classList.toggle('off', !r.enabled); updateMissingRuleTargets(); };
-    $('.r-kind', row).onchange = (e) => { r.kind = e.target.value; renderRules(); };
-    $('.r-val', row).oninput = (e) => { r.value = e.target.value; updateMissingRuleTargets(); };
-    $('.r-target', row).onchange = (e) => { r.target = e.target.value; updateMissingRuleTargets(); };
-    $('.r-up', row).onclick = () => { if (i > 0) { rulesDraft.rules.splice(i - 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); } };
-    $('.r-down', row).onclick = () => { if (i < rulesDraft.rules.length - 1) { rulesDraft.rules.splice(i + 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); } };
-    $('.r-del', row).onclick = () => { rulesDraft.rules.splice(i, 1); renderRules(); };
+    $('.r-on', row).onchange = (e) => { r.enabled = e.target.checked; row.classList.toggle('off', !r.enabled); updateRuleControls(); };
+    $('.r-kind', row).onchange = (e) => { r.kind = e.target.value; renderRules(); focusRule(i, '.r-kind'); };
+    $('.r-val', row).oninput = (e) => { r.value = e.target.value; updateRuleControls(); };
+    $('.r-target', row).onchange = (e) => { r.target = e.target.value; updateRuleControls(); };
+    $('.r-up', row).onclick = () => { if (i > 0) { rulesDraft.rules.splice(i - 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); focusRule(i - 1, '.r-up'); } };
+    $('.r-down', row).onclick = () => { if (i < rulesDraft.rules.length - 1) { rulesDraft.rules.splice(i + 1, 0, rulesDraft.rules.splice(i, 1)[0]); renderRules(); focusRule(i + 1, '.r-down'); } };
+    $('.r-del', row).onclick = () => { rulesDraft.rules.splice(i, 1); renderRules(); focusRule(Math.min(i, rulesDraft.rules.length - 1), '.r-del'); };
   });
-  updateMissingRuleTargets();
+  updateRuleControls();
   $('#geo-status').textContent = t('geo.status', snap.geoip_file ? '✓' : t('geo.missing'), snap.geosite_file ? '✓' : t('geo.missing'));
   fillCountries();
+}
+
+function focusRule(index, selector) {
+  const row = $(`#rules [data-i="${index}"]`);
+  const control = row && $(selector, row);
+  (control && !control.disabled ? control : row ? $('.r-val', row) : $('#rule-add')).focus();
 }
 
 function fillCountries() {
@@ -1302,9 +1427,17 @@ function fillCountries() {
   sel.innerHTML = items.map(([c, n]) => `<option value="${c}" ${c === region ? 'selected' : ''}>${esc(n)} (${c})</option>`).join('');
 }
 
-$('#final-target').addEventListener('change', (e) => { rulesDraft.final = e.target.value; updateMissingRuleTargets(); });
+$('#final-target').addEventListener('change', (e) => { rulesDraft.final = e.target.value; updateRuleControls(); });
 $('#rule-add').addEventListener('click', () => { rulesDraft.rules.push({ kind: 'domain_suffix', value: '', target: 'proxy', enabled: true }); renderRules(); $$('#rules .r-val').at(-1).focus(); });
-$('#preset-country').addEventListener('click', () => $('#country-panel').classList.toggle('hidden'));
+$('#preset-country').addEventListener('click', () => {
+  const showing = $('#country-panel').classList.toggle('hidden') === false;
+  if (showing) $('#country-select').focus();
+});
+$$('.rules-preset-menu button').forEach(button => button.addEventListener('click', () => {
+  const presets = button.closest('details');
+  if (presets.contains(document.activeElement)) $('summary', presets).focus();
+  presets.open = false;
+}));
 $('#country-add').addEventListener('click', () => {
   const cc = $('#country-select').value;
   if (!cc) return;
@@ -1331,15 +1464,31 @@ $$('[data-preset]').forEach((b) => b.addEventListener('click', () => {
   }
   renderRules();
 }));
-$('#rules-save').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
-  const rules = rulesToApply();
-  await invoke('set_rules', { rules, finalTarget: rulesDraft.final });
-  snap = await invoke('snapshot');
-  rulesDraft = null; renderRules();
-  toast(snap.status.connected ? t('rules.applied') : t('rules.saved'), 'ok', 2500);
-}));
+$('#rules-discard').addEventListener('click', () => {
+  rulesDraft = copySavedRules();
+  renderRules();
+  $('#rule-add').focus();
+});
+$('#rules-save').addEventListener('click', async () => {
+  if ($('#rules-save').disabled) return;
+  const submitted = rulesSignature(rulesDraft);
+  rulesSaving = true;
+  updateRuleControls();
+  try {
+    await invoke('set_rules', { rules: rulesToApply(), finalTarget: rulesDraft.final });
+    snap = await invoke('snapshot');
+    if (rulesSignature(rulesDraft) === submitted) rulesDraft = copySavedRules();
+    if (view === 'rules' && rulesSignature(rulesDraft) === rulesSignature(copySavedRules())) renderRules();
+    toast(snap.status.connected ? t('rules.applied') : t('rules.saved'), 'ok', 2500);
+  } catch (error) {
+    try { snap = await invoke('snapshot'); } catch {}
+    toast(error, 'error');
+  } finally {
+    rulesSaving = false;
+    updateRuleControls();
+  }
+});
 
-// ------------------------------------------------------------------ connections
 // ------------------------------------------------------------------ connections
 // Multi-part public suffixes where the registrable domain has three labels.
 // Not the full Public Suffix List — just the common ones, enough for grouping.
@@ -1412,6 +1561,24 @@ function outCell(c) {
     : `${esc(c.outbound)} ${engineBadge(c.engine === 'Xray' ? 'xray' : 'singbox')}`;
 }
 
+function previewConnection(connection) {
+  show('rules');
+  setRuleTool('preview');
+  clearRoutePreview();
+  $('#route-preview-host').value = connection.host;
+  $('#route-preview-port').value = connection.port;
+  $('#route-preview-app').value = connection.process || '';
+
+  const match = /^#(\d+)\s+(\w+)\s+(.+)$/.exec(connection.rule);
+  const source = connection.rule === 'final' ? t('routePreview.final')
+    : match && KINDS.includes(match[2])
+      ? t('routePreview.matched', match[1], t('kind.' + match[2]), match[3]) : connection.rule;
+  $('#route-preview-live').textContent = t('routePreview.result', source, outText(connection));
+  $('#route-preview-live-card').classList.remove('hidden');
+  $('#route-preview-host').focus();
+  previewForm.requestSubmit();
+}
+
 function connRow(c, now, child) {
   const dur = fmtDur((c.ended_ms || now) - c.started_ms);
   const net = c.network === 'udp' ? '<span class="net">UDP</span> ' : '';
@@ -1423,7 +1590,10 @@ function connRow(c, now, child) {
     <td class="c-dest" title="${esc(full)}">${net}${esc(destText(c))}</td>
     <td class="c-rule">${esc(c.rule)}</td><td class="c-out">${outCell(c)}</td>
     <td class="c-up num">${fmtBytes(c.up)}</td><td class="c-down num">${fmtBytes(c.down)}</td><td class="c-time num">${dur}</td>
-    <td class="c-act"><button class="icon-btn add" title="${t('conns.toRulesOne')}">+</button></td></tr>`;
+    <td class="c-act"><div class="conn-row-actions">
+      <button class="btn ghost inspect" type="button" aria-label="${esc(t('conns.inspectHost', full))}">${t('conns.inspect')}</button>
+      <button class="icon-btn add" type="button" title="${esc(t('conns.toRulesOne'))}" aria-label="${esc(t('conns.toRulesOne'))}">+</button>
+    </div></td></tr>`;
 }
 
 // The most frequent values of `get` in a group, for its one-line summary.
@@ -1572,6 +1742,11 @@ $('#conn-table tbody').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-id]');
   if (!tr) return;
   const id = +tr.dataset.id;
+  if (e.target.closest('.inspect')) {
+    const connection = connShown.find(row => row.id === id);
+    if (connection) previewConnection(connection);
+    return;
+  }
   if (e.target.closest('.add')) {
     const c = connShown.find((x) => x.id === id);
     if (c) addToRulesDialog([c]);
@@ -1624,7 +1799,7 @@ const MATCHERS = [
 
 function existingValues(kind, target) {
   const set = new Set();
-  for (const r of snap.rules) {
+  for (const r of (rulesDraft?.rules ?? snap.rules)) {
     if (r.kind !== kind || r.target !== target || !r.enabled) continue;
     r.value.split(',').map((v) => v.trim().toLowerCase()).filter(Boolean).forEach((v) => set.add(v));
   }
@@ -1657,7 +1832,7 @@ function addToRulesDialog(conns, preferKind) {
       <label class="ar-target"><span class="muted small">${t('conns.sendTo')}</span><select class="ar-tsel">${targetOptions(target)}</select></label>
       <label class="check"><input type="checkbox" class="ar-top" checked /> <span>${t('conns.atTop')}</span></label>
     </div>
-    <div class="modal-actions"><button class="btn ghost" data-a="0">${t('dlg.cancel')}</button><button class="btn primary" data-a="1">${t('conns.addApply')}</button></div>
+    <div class="modal-actions"><button class="btn ghost" data-a="0">${t('dlg.cancel')}</button><button class="btn primary" data-a="1">${t('conns.addDraft')}</button></div>
   </div>`;
   const ta = $('.ar-values', wrap);
   const note = $('.ar-note', wrap);
@@ -1680,24 +1855,23 @@ function addToRulesDialog(conns, preferKind) {
   $$('input[name=ar-kind]', wrap).forEach((r) => r.addEventListener('change', () => { mi = +r.value; fill(); }));
   $('.ar-tsel', wrap).addEventListener('change', (e) => { target = e.target.value; fill(); });
   $('.ar-top', wrap).addEventListener('change', (e) => { top = e.target.checked; });
-  wrap.addEventListener('click', async (e) => {
+  wrap.addEventListener('click', (e) => {
     if (e.target === wrap || e.target.closest('[data-a="0"]')) return done();
     const ok = e.target.closest('[data-a="1"]');
     if (!ok) return;
     const values = [...new Set(ta.value.split(/[,\s]+/).map((v) => v.trim()).filter(Boolean))];
     if (!values.length) { toast(t('conns.nothingToAdd'), 'error', 3000); return; }
-    await withBusy(ok, async () => {
-      const rule = { kind: MATCHERS[mi].kind, value: values.join(','), target, enabled: true };
-      const rules = JSON.parse(JSON.stringify(snap.rules));
-      if (top) rules.unshift(rule); else rules.push(rule);
-      await invoke('set_rules', { rules, finalTarget: snap.settings.final_target });
-      snap = await invoke('snapshot');
-      rulesDraft = null;
-      done();
-      for (const c of conns) connSel.delete(c.id);
-      renderConns(connList);
-      toast(t(snap.status.connected ? 'conns.ruleAdded' : 'conns.ruleSaved', values.length), 'ok', 3000);
-    });
+    if (!rulesDraft) rulesDraft = copySavedRules();
+    const rule = { kind: MATCHERS[mi].kind, value: values.join(','), target, enabled: true };
+    if (top) rulesDraft.rules.unshift(rule);
+    else rulesDraft.rules.push(rule);
+    done();
+    for (const c of conns) connSel.delete(c.id);
+    updateSelBar();
+    setRuleTool(null);
+    show('rules');
+    focusRule(top ? 0 : rulesDraft.rules.length - 1, '.r-val');
+    toast(t('conns.draftAdded'), 'ok', 3000);
   });
   document.addEventListener('keydown', onKey);
   document.body.appendChild(wrap);

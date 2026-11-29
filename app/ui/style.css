@@ -22,7 +22,10 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-size: 14px; }
 body { overflow: hidden; user-select: none; -webkit-font-smoothing: antialiased; }
 button, input, select, textarea { font: inherit; color: inherit; }
-input, textarea, .logs, .logview { user-select: text; }
+input, textarea, .logs, #view-logs.active { display: flex; flex-direction: column; height: 100%; }
+.log-history:has(button:not(.hidden)) { margin-bottom: 8px; }
+#view-logs .logview { flex: 1; min-height: 120px; height: auto; }
+.logview { user-select: text; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .hidden { display: none !important; }
@@ -788,4 +791,12 @@ select { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .view, .dot.busy { animation: none; }
+}
+
+.rule.invalid { border-color: rgba(248, 113, 113, .42); }
+.rule .r-val[aria-invalid="true"] { border-color: var(--bad); }
+.r-validation { grid-column: 2 / -1; margin: 0; font-size: 12px; line-height: 1.4; color: var(--warn); }
+.rule.invalid .r-validation { color: var(--bad); }
+@media (max-width: 760px) {
+  .r-validation { grid-area: auto / 1 / auto / -1; }
 }

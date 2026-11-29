@@ -180,8 +180,10 @@ function restoreView() {
 }
 
 function show(v) {
-  const switching = view !== v;
+  const previous = view;
+  const switching = previous !== v;
   view = v;
+  if (switching) releaseView(previous);
   saveView();
   setNavExpanded(false);
   $$('.nav [data-view]').forEach((button) => {
@@ -199,6 +201,22 @@ function show(v) {
   if (v === 'engines') { renderEngines(); if (!Object.keys(versions).length) loadEngineVersions().catch(() => {}); }
   if (v === 'home' && snap) renderHome();
   tickView();
+}
+
+function releaseView(previous) {
+  if (previous === 'nodes') {
+    $('#node-list').replaceChildren();
+    nodesKey = '';
+  } else if (previous === 'conns') {
+    $('#conn-table tbody').replaceChildren();
+    connList = [];
+    connShown = [];
+    connGroups = [];
+  } else if (previous === 'logs') {
+    $('#logs').replaceChildren();
+    logs.key = null;
+    logs.visibleLimit = LOG_PAGE_SIZE;
+  }
 }
 
 function rerenderAll() {
@@ -280,12 +298,19 @@ try {
   }
 } catch (e) { console.error(e); }
 
+let connectionsPolling = false;
 async function tickView() {
   if (!appVisible) return;
   try {
-    if (view === 'conns') {
-      const rows = await invoke('connections');
-      if (view === 'conns' && !$('#conn-table tbody').contains(document.activeElement)) renderConns(rows);
+    const connectionsFocused = () => $('#conn-table tbody').contains(document.activeElement);
+    if (view === 'conns' && !connectionsPolling && !connectionsFocused()) {
+      connectionsPolling = true;
+      try {
+        const rows = await invoke('connections');
+        if (view === 'conns' && appVisible && !connectionsFocused()) renderConns(rows);
+      } finally {
+        connectionsPolling = false;
+      }
     }
     if (view === 'logs') await pollLogs();
   } catch (e) { console.error(e); }
@@ -973,6 +998,7 @@ function nodeEditor(n) {
 }
 
 function renderNodes() {
+  if (view !== 'nodes' || !snap) return;
   const filter = $('#node-filter').value.trim().toLowerCase();
   const key = JSON.stringify([lang, nodeSort, smartShown, [...collapsed], snap.settings.smart_connect, snap.selected, filter, snap.nodes.map((n) => [n.id, n.name, n.engine, n.effective, n.latency, n.source, n.server, n.port, n.summary]), snap.subscriptions]);
   if (key === nodesKey) return;
@@ -1221,14 +1247,32 @@ function rulesSignature(draft) {
 let rulesSaving = false;
 function updateRuleControls() {
   const dirty = rulesSignature(rulesDraft) !== rulesSignature(copySavedRules());
-  const incomplete = rulesDraft.rules.some(rule => !rule.value.trim());
+  const checks = validateRuleDraft(rulesDraft.rules);
+  const errors = checks.filter(result => result.error).length;
+  $$('#rules .rule').forEach((row, index) => {
+    const { error, warning, earlier } = checks[index];
+    const input = $('.r-val', row);
+    const detail = $('.r-validation', row);
+    const key = error ? 'rules.validation.' + error
+      : warning === 'shadowed' && earlier === null ? 'rules.validation.shadowedMultiple'
+        : warning ? 'rules.validation.' + warning : '';
+    const message = key ? t(key, earlier) : '';
+    if (detail.textContent !== message) detail.textContent = message;
+    detail.classList.toggle('hidden', !key);
+    row.classList.toggle('invalid', Boolean(error));
+    if (error) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+    if (key) input.setAttribute('aria-describedby', detail.id);
+    else input.removeAttribute('aria-describedby');
+  });
   const status = $('#rules-draft-status');
-  const message = t(rulesSaving ? 'rules.saving' : dirty
-    ? (incomplete ? 'rules.incomplete' : 'rules.unsaved') : 'rules.upToDate');
+  const onlyEmpty = errors > 0 && checks.every(result => !result.error || result.error === 'empty');
+  const message = t(rulesSaving ? 'rules.saving' : errors
+    ? (onlyEmpty ? 'rules.incomplete' : 'rules.validation.summary') : dirty ? 'rules.unsaved' : 'rules.upToDate', errors);
   if (status.textContent !== message) status.textContent = message;
-  status.classList.toggle('dirty', dirty && !rulesSaving);
+  status.classList.toggle('dirty', (dirty || errors > 0) && !rulesSaving);
   $('#rules-commit').classList.toggle('dirty', dirty);
-  $('#rules-save').disabled = rulesSaving || !dirty || incomplete;
+  $('#rules-save').disabled = rulesSaving || !dirty || errors > 0;
   const discard = $('#rules-discard');
   discard.classList.toggle('hidden', !dirty);
   discard.disabled = rulesSaving;
@@ -1392,6 +1436,7 @@ function renderRules() {
       <button class="icon-btn r-up" title="${esc(t('rules.up'))}" aria-label="${esc(t('rules.up'))}" ${i === 0 ? 'disabled' : ''}>↑</button>
       <button class="icon-btn r-down" title="${esc(t('rules.down'))}" aria-label="${esc(t('rules.down'))}" ${i === rulesDraft.rules.length - 1 ? 'disabled' : ''}>↓</button>
       <button class="icon-btn r-del" title="${esc(t('rules.del'))}" aria-label="${esc(t('rules.del'))}">×</button>
+      <p class="r-validation hidden" id="rule-validation-${i}"></p>
     </div>`).join('') || `<div class="empty">${t('rules.empty')}</div>`;
 
   $$('#rules .rule').forEach((row) => {
@@ -1952,8 +1997,12 @@ $('#btn-engines-reset').addEventListener('click', (e) => withBusy(e.currentTarge
 
 // ------------------------------------------------------------------ logs
 // ---- logs: levels, sources, search; polled incrementally
-const logs = { entries: [], seq: 0, level: 'all', source: '', shown: 0, key: '' };
 const LOG_KEEP = 5000;
+const LOG_PAGE_SIZE = 400;
+const LOG_VISIBLE_MAX = 2000;
+const logs = {
+  entries: [], seq: 0, level: 'all', source: '', key: null, polling: false, visibleLimit: LOG_PAGE_SIZE,
+};
 const LEVEL_RANK = { debug: 0, info: 1, warn: 2, error: 3 };
 
 // "Verbose log": every connection goes to the log (opened, closed, rule, result).
@@ -1967,14 +2016,22 @@ $('#log-verbose').addEventListener('change', async (e) => {
 });
 
 async function pollLogs() {
-  $('#log-verbose').checked = !!(snap && snap.settings.verbose_log);
-  const fresh = await invoke('log_entries', { since: logs.seq });
-  if (fresh.length) {
-    logs.seq = fresh.at(-1).seq;
-    logs.entries.push(...fresh);
-    if (logs.entries.length > LOG_KEEP) logs.entries.splice(0, logs.entries.length - LOG_KEEP);
+  if (logs.polling) return;
+  $('#log-verbose').checked = !!snap?.settings.verbose_log;
+  logs.polling = true;
+  try {
+    const fresh = await invoke('log_entries', { since: logs.seq });
+    if (fresh.length) {
+      logs.seq = fresh.at(-1).seq;
+      logs.entries.push(...fresh);
+      if (logs.entries.length > LOG_KEEP) logs.entries.splice(0, logs.entries.length - LOG_KEEP);
+    }
+    if (view === 'logs' && appVisible && (fresh.length || logs.key === null)) {
+      renderLogs({ followNew: true });
+    }
+  } finally {
+    logs.polling = false;
   }
-  renderLogs(fresh.length > 0);
 }
 
 function logMatches(e, f) {
@@ -1991,60 +2048,77 @@ function logTime(ts) {
 }
 function logRow(e) {
   const lvl = { error: 'ERR', warn: 'WARN', info: 'INFO', debug: 'DBG' }[e.level] || e.level;
-  return `<div class="lg lv-${e.level}"><span class="lg-t" title="${esc(new Date(e.ts).toLocaleString())}">${logTime(e.ts)}</span><span class="lg-l">${lvl}</span><button class="lg-s" data-src="${esc(e.source)}">${esc(e.source)}</button><span class="lg-m">${esc(e.msg)}</span></div>`;
+  return `<div class="lg lv-${e.level}" data-seq="${e.seq}"><span class="lg-t" title="${esc(new Date(e.ts).toLocaleString())}">${logTime(e.ts)}</span><span class="lg-l">${lvl}</span><button class="lg-s" data-src="${esc(e.source)}">${esc(e.source)}</button><span class="lg-m">${esc(e.msg)}</span></div>`;
 }
 
-function renderLogs(appended) {
+function renderLogs({ followNew = false, showOlder = false } = {}) {
   const el = $('#logs');
   const f = $('#log-filter').value.trim().toLowerCase();
-  // Level buttons show how many warnings / errors there are.
-  const warn = logs.entries.filter((e) => e.level === 'warn' || e.level === 'error').length;
-  const err = logs.entries.filter((e) => e.level === 'error').length;
+  const key = [f, logs.level, logs.source, lang].join('\u0001');
+  const filterChanged = key !== logs.key;
+  const previousHeight = el.scrollHeight;
+  const previousTop = el.scrollTop;
+  const atBottom = previousHeight - previousTop - el.clientHeight < 40;
+  if (filterChanged) logs.visibleLimit = LOG_PAGE_SIZE;
+
+  let warn = 0;
+  let err = 0;
+  const sources = new Set();
+  const matching = [];
+  for (const entry of logs.entries) {
+    if (entry.level === 'warn' || entry.level === 'error') warn++;
+    if (entry.level === 'error') err++;
+    sources.add(entry.source);
+    if (logMatches(entry, f)) matching.push(entry);
+  }
   $('#log-level [data-level="warn"]').textContent = t('logs.warn') + (warn ? ` (${warn})` : '');
   $('#log-level [data-level="error"]').textContent = t('logs.errors') + (err ? ` (${err})` : '');
-  const sources = [...new Set(logs.entries.map((e) => e.source))].sort();
-  const srcSel = $('#log-source');
-  const srcKey = sources.join('|') + lang;
-  if (srcSel.dataset.key !== srcKey) {
-    srcSel.dataset.key = srcKey;
-    srcSel.innerHTML = `<option value="">${t('logs.allSources')}</option>` + sources.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
-    srcSel.value = logs.source;
+  const sortedSources = [...sources].sort();
+  const sourceSelect = $('#log-source');
+  const sourceKey = sortedSources.join('|') + lang;
+  if (sourceSelect.dataset.key !== sourceKey) {
+    sourceSelect.dataset.key = sourceKey;
+    sourceSelect.innerHTML = `<option value="">${t('logs.allSources')}</option>` + sortedSources.map(source =>
+      `<option value="${esc(source)}">${esc(source)}</option>`).join('');
+    sourceSelect.value = logs.source;
   }
-  const key = [f, logs.level, logs.source, lang].join('\u0001');
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-  if (key !== logs.key || !appended || logs.shown > logs.entries.length) {
-    // Full redraw (filters changed): the last 2000 matching lines.
-    logs.key = key;
-    const rows = logs.entries.filter((e) => logMatches(e, f)).slice(-2000);
+
+  const rows = matching.slice(-logs.visibleLimit);
+  $('#log-older').classList.toggle('hidden', rows.length === matching.length || logs.visibleLimit === LOG_VISIBLE_MAX);
+  if (filterChanged || showOlder || !rows.length) {
     el.innerHTML = rows.map(logRow).join('') || `<div class="empty">${t(logs.entries.length ? 'logs.nothing' : 'logs.empty')}</div>`;
-    logs.shown = logs.entries.length;
   } else {
-    // Only the new lines.
-    const add = logs.entries.slice(logs.shown).filter((e) => logMatches(e, f));
-    logs.shown = logs.entries.length;
-    if (add.length) {
-      const empty = $('.empty', el);
-      if (empty) empty.remove();
-      el.insertAdjacentHTML('beforeend', add.map(logRow).join(''));
-      while (el.childElementCount > 2500) el.firstElementChild.remove();
+    // Use sequence numbers because the history can slide while its length stays constant.
+    $('.empty', el)?.remove();
+    while (el.firstElementChild && Number(el.firstElementChild.dataset.seq) < rows[0].seq) {
+      el.firstElementChild.remove();
     }
+    const last = Number(el.lastElementChild?.dataset.seq ?? 0);
+    const added = rows.filter(row => row.seq > last);
+    if (added.length) el.insertAdjacentHTML('beforeend', added.map(logRow).join(''));
   }
-  if ($('#log-follow').checked && (atBottom || !appended)) el.scrollTop = el.scrollHeight;
+  logs.key = key;
+  if (showOlder) el.scrollTop = previousTop + el.scrollHeight - previousHeight;
+  else if ($('#log-follow').checked && (filterChanged || (atBottom && followNew))) el.scrollTop = el.scrollHeight;
 }
 
-$('#log-filter').addEventListener('input', () => renderLogs(false));
-$('#log-source').addEventListener('change', (e) => { logs.source = e.target.value; renderLogs(false); });
+$('#log-older').addEventListener('click', () => {
+  logs.visibleLimit = Math.min(logs.visibleLimit + LOG_PAGE_SIZE, LOG_VISIBLE_MAX);
+  renderLogs({ showOlder: true });
+});
+$('#log-filter').addEventListener('input', () => renderLogs());
+$('#log-source').addEventListener('change', (e) => { logs.source = e.target.value; renderLogs(); });
 $$('#log-level button').forEach((b) => b.addEventListener('click', () => {
   logs.level = b.dataset.level;
   $$('#log-level button').forEach((x) => x.classList.toggle('active', x === b));
-  renderLogs(false);
+  renderLogs();
 }));
 $('#logs').addEventListener('click', (e) => {
   const s = e.target.closest('.lg-s');
   if (!s) return;
   logs.source = logs.source === s.dataset.src ? '' : s.dataset.src;
   $('#log-source').value = logs.source;
-  renderLogs(false);
+  renderLogs();
 });
 $('#log-follow').addEventListener('change', (e) => { if (e.target.checked) $('#logs').scrollTop = $('#logs').scrollHeight; });
 

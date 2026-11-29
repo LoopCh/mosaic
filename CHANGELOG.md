@@ -2,6 +2,17 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.0 — rule validation and a lighter interface
+
+- **Draft rule validation** marks invalid IP addresses, subnets and port ranges inline before applying.
+  Duplicate conditions and rules fully covered by earlier entries are shown as warnings.
+- **Rule workflow** keeps draft edits when switching screens. The Connections screen can load a
+  destination into the route preview and compare the recorded route with the draft.
+- **Mobile navigation** uses four labeled sections and a More menu for engines, logs and settings.
+- **WebView performance** keeps fewer log rows on screen, updates them incrementally and releases
+  the rendered lists for logs, connections and nodes when leaving those screens. Older log entries
+  can be shown on demand, and filtering still searches the retained history.
+
 ## 0.12.0 — route preview, rule profiles and native TUN
 
 - **Route preview** evaluates the current draft using the same rule order as live routing.

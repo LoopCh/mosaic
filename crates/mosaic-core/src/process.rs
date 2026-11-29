@@ -15,22 +15,12 @@ use crate::util::LogBuf;
 
 pub struct EngineProcess {
     pub kind: EngineKind,
-    /// "engine" for outbound engines, "tun" for the TUN adapter.
-    pub role: &'static str,
     pub pid: Option<u32>,
     child: Child,
 }
 
 impl EngineProcess {
-    pub fn tag(kind: EngineKind, role: &str) -> String {
-        if role == "tun" {
-            format!("{}/tun", kind.label())
-        } else {
-            kind.label().to_string()
-        }
-    }
-
-    pub async fn spawn(kind: EngineKind, role: &'static str, exe: &Path, config: &Path, logs: Arc<LogBuf>) -> Result<Self, String> {
+    pub async fn spawn(kind: EngineKind, exe: &Path, config: &Path, logs: Arc<LogBuf>) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
         cmd.arg("run").arg("-c").arg(config);
         if kind == EngineKind::Singbox {
@@ -55,7 +45,7 @@ impl EngineProcess {
             }
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
-        let tag = Self::tag(kind, role);
+        let tag = kind.label().to_string();
         if let Some(out) = child.stdout.take() {
             pump(out, tag.clone(), logs.clone());
         }
@@ -63,7 +53,7 @@ impl EngineProcess {
             pump(err, tag.clone(), logs.clone());
         }
         logs.push(format!("[hub] started {tag} (pid {})", child.id().unwrap_or(0)));
-        Ok(Self { kind, role, pid: child.id(), child })
+        Ok(Self { kind, pid: child.id(), child })
     }
 
     /// Some(exit status) if the process has already exited.
@@ -75,8 +65,7 @@ impl EngineProcess {
     }
 
     pub async fn stop(mut self) {
-        // Unix: ask first. The sing-box TUN adapter removes its routes and `ip rule`
-        // entries only when it exits normally; SIGKILL leaves them behind.
+        // Let Unix engines shut down gracefully before escalating to SIGKILL.
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             unsafe {

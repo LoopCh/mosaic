@@ -156,6 +156,23 @@
         </div>
       </header>
       <p class="muted lead" data-i18n="rules.lead"></p>
+      <form class="card route-preview" id="route-preview">
+        <h2 data-i18n="routePreview.title"></h2>
+        <p class="muted small" data-i18n="routePreview.hint"></p>
+        <div class="route-preview-fields">
+          <label for="route-preview-host"><span data-i18n="routePreview.host"></span>
+            <input id="route-preview-host" placeholder="example.com" required maxlength="255" />
+          </label>
+          <label for="route-preview-port"><span data-i18n="routePreview.port"></span>
+            <input id="route-preview-port" type="number" min="1" max="65535" step="1" value="443" required />
+          </label>
+          <label for="route-preview-app"><span data-i18n="routePreview.app"></span>
+            <input id="route-preview-app" data-i18n-ph="routePreview.optional" maxlength="255" />
+          </label>
+          <button class="btn" type="submit" data-i18n="routePreview.check"></button>
+        </div>
+        <div id="route-preview-result" class="route-preview-result" role="status" aria-live="polite"></div>
+      </form>
       <div class="card country hidden" id="country-panel">
         <span data-i18n="rules.countryLabel"></span>
         <select id="country-select"></select>
@@ -281,7 +298,6 @@
       </div>
       <div class="card set-card">
         <h2 data-i18n="sec.tun" data-i18n-android="sec.vpn"></h2>
-        <div class="set-row desktop-only"><div class="set-text"><div class="set-title" data-i18n="set.tunstack.t"></div><div class="set-desc" data-i18n="set.tunstack.d"></div></div><div class="set-ctl"><select id="set-tunstack"><option value="singbox" data-i18n="settings.tunSingbox"></option><option value="native" data-i18n="settings.tunNative"></option></select></div></div>
         <div class="set-row desktop-only"><div class="set-text"><div class="set-title" data-i18n="set.dnsleak.t"></div><div class="set-desc" data-i18n="set.dnsleak.d"></div></div><div class="set-ctl"><label class="switch"><input type="checkbox" id="set-dnsleak" /><span></span></label></div></div>
         <div class="set-row desktop-only"><div class="set-text"><div class="set-title" data-i18n="set.ks.t"></div><div class="set-desc" data-i18n="set.ks.d"></div><div class="set-desc ks-note" id="ks-note"></div></div><div class="set-ctl"><label class="switch"><input type="checkbox" id="set-ks" /><span></span></label></div></div>
         <div class="set-row android-only"><div class="set-text"><div class="set-title" data-i18n="set.ks.t"></div><div class="set-desc" data-i18n="set.ksAndroid.d"></div><div class="set-desc ks-note" id="ks-android-state"></div></div><div class="set-ctl"><button class="btn" id="ks-open-vpn" data-i18n="set.ksAndroid.open"></button></div></div>

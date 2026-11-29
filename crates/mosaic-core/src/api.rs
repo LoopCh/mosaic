@@ -46,6 +46,7 @@ pub async fn dispatch(ctl: &Arc<Controller>, cmd: &str, args: &Value) -> Result<
             let engine: EngineChoice = arg(args, &["engine"])?;
             json(ctl.set_node_engine(&id, engine).await?)
         }
+        "preview_route" => json(ctl.preview_route(arg(args, &["request"])?).await?),
         "set_rules" => {
             let rules: Vec<Rule> = arg(args, &["rules"])?;
             let final_target: String = arg(args, &["finalTarget", "final_target"])?;

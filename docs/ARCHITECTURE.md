@@ -41,10 +41,8 @@
 | --- | --- | --- |
 | Windows, прокси / системный прокси | mosaic.exe, xray.exe, sing-box.exe (по необходимости) | — |
 | Windows, TUN «свой» | то же | mosaic.exe (wintun), нужны права администратора |
-| Windows, TUN «адаптер sing-box» | + второй sing-box.exe (адаптер) | sing-box |
 | Linux, прокси / системный прокси | mosaic, xray, sing-box | — |
 | Linux, TUN «свой» | + mosaic-tun-helper (с cap_net_admin) | помощник; Mosaic подключается без прав |
-| Linux, TUN «адаптер sing-box» | + sing-box-tun (с cap_net_admin) | sing-box |
 | Android, VPN | процесс приложения (Kotlin + libmosaic.so), libxray.so, libsingbox.so | VpnService (система) |
 
 Ядро запускается, только если есть хотя бы один узел для него (матрица возможностей, §6).
@@ -84,7 +82,6 @@
 | --- | --- |
 | Прокси-режимы | Имена резолвит удалённая сторона (узел) или локальный резолвер для прямых соединений |
 | TUN (свой стек) | Ответы даёт сам стек (`serve_dns`): A → fake-IP из 198.18.0.0/15 (по нему hub узнаёт домен); AAAA/HTTPS/SVCB → пусто; остальные типы → «удалённый DNS» (DNS-over-TCP через узел, по умолчанию 1.1.1.1); имена серверов узлов → настоящие адреса |
-| TUN (адаптер sing-box) | То же внутри sing-box: `hijack-dns`, fakeip, удалённый DNS через hub, имена серверов → прямой DNS |
 | IP-правила | Имя резолвится через узел (по умолчанию) или локально; кеш в `resolver::DnsCache` |
 | Собственные запросы hub | `Resolver::Udp(direct_dns)` (по умолчанию 8.8.8.8), сокет привязан к физическому интерфейсу |
 
@@ -104,9 +101,7 @@
 | Платформа, стек | Ядра → серверы | Прямые соединения hub |
 | --- | --- | --- |
 | Windows, свой | обходные маршруты /32 через физический шлюз (`netsh`) | `IP_UNICAST_IF` на физический интерфейс |
-| Windows, sing-box | правило `process_name` → direct + `route_exclude_address` | через вход `direct-in` адаптера |
 | Linux, свой | серверы как IP (резолв до подъёма TUN) + маршруты /32 от помощника | `SO_BINDTODEVICE` (без прав с Linux 5.7) |
-| Linux, sing-box | `route_exclude_address` + серверы как IP | через `direct-in`; стек gVisor (брандмауэр не мешает) |
 | Android | приложение исключено из VPN (`addDisallowedApplication`), серверы как IP | то же исключение |
 
 ---
@@ -125,7 +120,7 @@
 * **Фоновый цикл** (`run_background`, тик 10 с): Smart Connect (активный узел — каждые 20 с, все — раз
   в 3 мин), обновление подписок по расписанию, проверка новых версий Mosaic (Windows, Linux).
 * **Подключение** (`connect`): ядра → hub → **проверка узла** → режим (системный прокси / TUN) → защита DNS
-  и проверка → «connected». Любая ошибка — полный откат (`teardown`): TUN, адаптер, hub, ядра, фильтры DNS
+  и проверка → «connected». Любая ошибка — полный откат (`teardown`): TUN, hub, ядра, фильтры DNS
   последними.
   * Проверка узла (`check_before_switch`, 0.10): HTTP-запрос на URL теста задержки через SOCKS ядра,
     6 с × 2 попытки, **до** переключения системы — мёртвый узел не оставляет пользователя без интернета.
@@ -167,7 +162,7 @@
 | Состояние | `state.json` | то же | то же |
 | Конфиги ядер на сессию | `run\xray.json`, `run\singbox.json`, `run\tun.json` | `run/…` | `run/…` |
 | Обновлённые ядра | `engines\` (приоритет над встроенными) | `engines/` | — (обновляются с приложением) |
-| Встроенные ядра | рядом с exe: `engines\` | пакет → копия в `bin/` (xray, sing-box, sing-box-tun, mosaic-tun-helper) | `nativeLibraryDir`: `libxray.so`, `libsingbox.so`; geo — `files/geo` |
+| Встроенные ядра | рядом с exe: `engines\` | пакет → копия в `bin/` (xray, sing-box) | `nativeLibraryDir`: `libxray.so`, `libsingbox.so`; geo — `files/geo` |
 | Автозапуск | `HKCU\…\Run` или задача планировщика (с правами) | `~/.config/autostart/mosaic.desktop` | `BootReceiver` |
 | Прочее | системный прокси в реестре | правило polkit `/etc/polkit-1/rules.d/49-mosaic.rules` | — |
 
@@ -178,7 +173,7 @@
 * **Модель (IR):** `Node { protocol, transport, security, engine }` — `model.rs`. Импорт: `links.rs` (ссылки, base64, JSON Xray) и `formats.rs` (Clash/mihomo YAML, sing-box JSON, заголовки подписки `subscription-userinfo`, `profile-title`).
 * **Матрица возможностей:** Xray — VLESS, VMess, Trojan, Shadowsocks (в т. ч. XHTTP); sing-box — всё,
   кроме XHTTP, плюс Hysteria2, TUIC, WireGuard. «Авто»: Xray для VLESS/VMess/Trojan, sing-box для остального.
-* **Компиляторы:** `engines/xray.rs`, `engines/singbox.rs` (слоты → конфиг; TUN-адаптер — `compile_tun`).
+* **Компиляторы:** `engines/xray.rs`, `engines/singbox.rs` (слоты → конфиг движка).
 * **Жизненный цикл:** `process.rs` — запуск без окна, логи в общий буфер, ожидание портов, остановка
   (на Unix SIGTERM, через 3 с SIGKILL).
 * **Обновления:** `updates.rs` — последний релиз на GitHub → архив своей ОС → SHA-256 → распаковка во
@@ -191,7 +186,7 @@
 | Что | Как |
 | --- | --- |
 | TUN на Windows | права администратора (UAC) |
-| TUN на Linux | Системный помощник с `cap_net_admin`. Для адаптера sing-box сетевые права выдаёт администратор |
+| TUN на Linux | Системный помощник с `cap_net_admin` |
 | TUN на Android | системное разрешение VPN |
 | Обновления | только файлы с SHA-256 из релиза; без суммы — отказ |
 | Доступ из LAN | выключен по умолчанию. Для HTTP и SOCKS5 требуется пароль |

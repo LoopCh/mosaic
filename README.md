@@ -37,7 +37,7 @@ and a status you can trust — on Windows, Linux and Android.
   new ones follow the new rule. Nothing restarts, the internet never drops.
 - **A status that does not lie.** Mosaic checks the node *before* it switches your system over, keeps checking it while
   connected, and shows clearly when the server stops answering — instead of a green “Connected” over a dead tunnel.
-- **TUN traffic protection.** System DNS verification, WebRTC leak protection and an optional kill switch are available depending on the platform and stack.
+- **TUN traffic protection.** System DNS verification, WebRTC leak protection and an optional kill switch are available depending on the platform.
 - **Made to be understood.** Every connection shows the app, the rule that matched and the node it went through.
   When something breaks, one click produces an anonymised diagnostic report.
 
@@ -127,7 +127,8 @@ clipboard or a QR code, a Quick Settings tile, connect on boot and the system's 
   including node exceptions, keep their priority. Android uses “Block connections without VPN”.
 - **DNS verification** in TUN on Windows and Linux checks the system resolver before reporting a connection. Windows also applies WFP filters for DNS.
 - **WebRTC leak protection** — STUN requests always go through the node, even for sites with a *Direct* rule.
-- **Two TUN stacks** — Mosaic's own, written in Rust (always on Android), or the sing-box TUN adapter.
+- **Native Rust TUN** on Windows, Linux and Android. Xray and sing-box remain available as node engines.
+- **Route preview** checks draft rules for a destination, port and optional application without opening a connection.
 - **Subscriptions** refresh on a schedule; titles, traffic and expiry come from the provider's headers.
 - **Engine updates** from GitHub with SHA-256 verification and automatic rollback.
 - **Tray** with node switching; the icon is grey when off, amber when the server does not answer, colourful when connected.

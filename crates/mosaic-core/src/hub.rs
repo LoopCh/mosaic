@@ -54,6 +54,29 @@ pub enum Verdict {
     NeedIp,
 }
 
+#[derive(Clone, Copy)]
+enum RuleMatch {
+    Rule(usize),
+    Final,
+    NeedsDns,
+}
+
+#[derive(serde::Serialize)]
+pub struct RoutePreview {
+    pub outcome: Option<PreviewOutcome>,
+    pub needs_application: bool,
+    pub geo_warnings: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct PreviewOutcome {
+    /// Zero-based position in the supplied draft. None is the final target.
+    pub rule_index: Option<usize>,
+    pub outbound: &'static str,
+    pub node: Option<String>,
+    pub engine: Option<EngineKind>,
+}
+
 /// Immutable routing table; swapped atomically on every change.
 #[derive(Clone)]
 pub struct Routing {
@@ -61,9 +84,6 @@ pub struct Routing {
     pub final_target: String,
     pub selected: Option<String>,
     pub upstreams: HashMap<String, Upstream>,
-    /// sing-box TUN adapter mode: "direct" goes through this SOCKS port of the
-    /// adapter, because the system resolver would hand the hub fake IPs.
-    pub direct_via: Option<u16>,
     pub geo: Arc<GeoData>,
     pub strategy: DomainStrategy,
     /// Local/direct DNS.
@@ -74,6 +94,7 @@ pub struct Routing {
     pub remote_cache: Arc<DnsCache>,
     /// See `Settings::webrtc_protection`.
     pub webrtc_guard: bool,
+    pub block_quic: bool,
     /// For WebRTC events (what the protection did, once a minute per server).
     pub logs: Option<Arc<LogBuf>>,
 }
@@ -94,7 +115,6 @@ impl Routing {
             final_target: final_target.to_string(),
             selected: None,
             upstreams: HashMap::new(),
-            direct_via: None,
             geo: Arc::new(GeoData::default()),
             strategy: DomainStrategy::AsIs,
             resolver: Arc::new(Resolver::system()),
@@ -102,6 +122,7 @@ impl Routing {
             ip_rule_dns: IpRuleDns::Remote,
             remote_cache: Arc::new(DnsCache::default()),
             webrtc_guard: false,
+            block_quic: false,
             logs: None,
         }
     }
@@ -114,6 +135,9 @@ impl Routing {
     /// carry UDP at all — an HTTP proxy cannot, and a quick refusal lets the app fall back to
     /// TCP (QUIC → HTTPS) instead of waiting for packets that go nowhere.
     pub fn guard_udp(&self, decided: (Decision, String), host: &str, port: u16, process: Option<&str>, payload: &[u8]) -> (Decision, String) {
+        if self.block_quic && port == 443 {
+            return (Decision::Block, "QUIC protection".into());
+        }
         let (d, rule) = self.stun_guard(decided, host, port, process, payload);
         match &d {
             Decision::Via(u) if !u.udp => {
@@ -212,23 +236,59 @@ impl Routing {
     /// `resolved_ip` is set on the second pass after a NeedIp verdict.
     /// `process` is the application's executable name, when known.
     pub fn decide(&self, host: &str, port: u16, resolved_ip: Option<IpAddr>, process: Option<&str>) -> Verdict {
-        let h = host.to_ascii_lowercase();
-        let literal: Option<IpAddr> = h.trim_matches(|c| c == '[' || c == ']').parse().ok();
-        let ip = literal.or(resolved_ip);
-        for (i, r) in self.rules.iter().enumerate() {
-            if r.enabled && rules::matches(r, &h, ip, port, process, &self.geo) {
-                let mut v = r.value.clone();
-                if v.chars().count() > 40 {
-                    v = v.chars().take(40).collect::<String>() + "…";
+        match self.match_rule(host, port, resolved_ip, process) {
+            RuleMatch::Rule(i) => {
+                let r = &self.rules[i];
+                let mut value = r.value.clone();
+                if value.chars().count() > 40 {
+                    value = value.chars().take(40).collect::<String>() + "…";
                 }
-                return Verdict::Done(self.target(&r.target), format!("#{} {} {}", i + 1, r.kind.label(), v));
+                Verdict::Done(self.target(&r.target), format!("#{} {} {}", i + 1, r.kind.label(), value))
             }
+            RuleMatch::Final => Verdict::Done(self.target(&self.final_target), "final".into()),
+            RuleMatch::NeedsDns => Verdict::NeedIp,
         }
-        let has_ip_rules = self.rules.iter().any(|r| r.enabled && r.kind.needs_ip());
-        if self.strategy == DomainStrategy::IpIfNonMatch && ip.is_none() && resolved_ip.is_none() && has_ip_rules {
-            return Verdict::NeedIp;
+    }
+
+    fn match_rule(&self, host: &str, port: u16, resolved_ip: Option<IpAddr>, process: Option<&str>) -> RuleMatch {
+        let host = host.to_ascii_lowercase();
+        let literal: Option<IpAddr> = host.trim_matches(|c| c == '[' || c == ']').parse().ok();
+        let ip = literal.or(resolved_ip);
+        if let Some(index) = self.rules.iter().position(|r| r.enabled && rules::matches(r, &host, ip, port, process, &self.geo)) {
+            return RuleMatch::Rule(index);
         }
-        Verdict::Done(self.target(&self.final_target), "final".into())
+        if self.strategy == DomainStrategy::IpIfNonMatch && ip.is_none()
+            && self.rules.iter().any(|r| r.enabled && r.kind.needs_ip())
+        {
+            RuleMatch::NeedsDns
+        } else {
+            RuleMatch::Final
+        }
+    }
+
+    /// Evaluate draft rules without resolving names or connecting to a node.
+    pub(crate) fn preview(&self, host: &str, port: u16, process: Option<&str>) -> RoutePreview {
+        let matched = self.match_rule(host, port, None, process);
+        let rule_index = match matched {
+            RuleMatch::Rule(index) => Some(index),
+            RuleMatch::Final | RuleMatch::NeedsDns => None,
+        };
+        let earlier = rule_index.unwrap_or(self.rules.len());
+        let needs_application = process.is_none() && self.rules[..earlier].iter()
+            .any(|rule| rule.enabled && rule.kind == RuleKind::ProcessName && rule.value.split(',').any(|name| !name.trim().is_empty()));
+        let outcome = if matches!(matched, RuleMatch::NeedsDns) {
+            None
+        } else {
+            let target = rule_index.map_or(self.final_target.as_str(), |i| self.rules[i].target.as_str());
+            let (outbound, node, engine) = match self.target(target) {
+                Decision::Direct => ("direct", None, None),
+                Decision::Block if target == "block" => ("block", None, None),
+                Decision::Block => ("unavailable", None, None),
+                Decision::Via(u) => ("node", Some(u.name), Some(u.engine)),
+            };
+            Some(PreviewOutcome { rule_index, outbound, node, engine })
+        };
+        RoutePreview { outcome, needs_application, geo_warnings: Vec::new() }
     }
 
     /// Full decision including the resolve-and-retry step.
@@ -357,8 +417,7 @@ pub(crate) fn peer_process(s: &TcpStream, _routing: &Routing) -> Option<String> 
     if !peer.ip().is_loopback() {
         return None; // another device in the LAN
     }
-    // Through the sing-box TUN adapter every connection comes from sing-box itself.
-    crate::procinfo::process_of(peer, crate::procinfo::Proto::Tcp).filter(|p| !p.starts_with("sing-box"))
+    crate::procinfo::process_of(peer, crate::procinfo::Proto::Tcp)
 }
 
 pub(crate) fn valid_lan_password(password: &str) -> bool {
@@ -665,12 +724,7 @@ pub async fn connect_target(
     let res = match decision {
         Decision::Block => Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked by rule")),
         Decision::Direct => {
-            let fut = async {
-                match routing.direct_via {
-                    Some(p) => socks_connect(p, host, port).await,
-                    None => crate::net::connect_host(host, port, &routing.resolver).await,
-                }
-            };
+            let fut = crate::net::connect_host(host, port, &routing.resolver);
             match timeout(CONNECT_TIMEOUT, fut).await {
                 Ok(r) => r,
                 Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")),
@@ -1094,6 +1148,46 @@ mod tests {
             Verdict::Done(d, r) => (d, r),
             Verdict::NeedIp => panic!("unexpected NeedIp"),
         }
+    }
+
+    #[test]
+    fn preview_respects_rule_order_and_reports_missing_application() {
+        let mut routing = table(DomainStrategy::AsIs);
+        routing.rules.insert(0, rule(RuleKind::ProcessName, "firefox", "node:b"));
+        let generic = routing.preview("shop.example.de", 443, None);
+        assert!(generic.needs_application);
+        assert_eq!(generic.outcome.unwrap().rule_index, Some(1));
+
+        let app = routing.preview("shop.example.de", 443, Some("firefox.exe"));
+        assert!(!app.needs_application);
+        let outcome = app.outcome.unwrap();
+        assert_eq!(outcome.rule_index, Some(0));
+        assert_eq!(outcome.node.as_deref(), Some("B"));
+        assert_eq!(outcome.engine, Some(EngineKind::Singbox));
+    }
+
+    #[test]
+    fn preview_requests_dns_and_distinguishes_missing_nodes() {
+        let mut routing = table(DomainStrategy::IpIfNonMatch);
+        assert!(routing.preview("example.com", 443, None).outcome.is_none());
+        let ip = routing.preview("192.0.2.10", 443, None).outcome.unwrap();
+        assert_eq!(ip.outbound, "direct");
+        assert_eq!(ip.rule_index, Some(3));
+
+        routing.selected = None;
+        let final_route = routing.preview("203.0.113.5", 443, None).outcome.unwrap();
+        assert_eq!(final_route.outbound, "unavailable");
+        assert!(final_route.rule_index.is_none());
+    }
+
+    #[test]
+    fn quic_guard_blocks_udp_443_when_enabled() {
+        let mut routing = Routing::basic(Vec::new(), "direct");
+        let decision = || (Decision::Direct, "final".into());
+        assert!(matches!(routing.guard_udp(decision(), "example.com", 443, None, b"").0, Decision::Direct));
+        routing.block_quic = true;
+        assert!(matches!(routing.guard_udp(decision(), "example.com", 443, None, b"").0, Decision::Block));
+        assert!(matches!(routing.guard_udp(decision(), "example.com", 8443, None, b"").0, Decision::Direct));
     }
 
     #[test]

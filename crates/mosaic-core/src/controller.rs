@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use crate::engines::{self, singbox, Slot};
+use crate::engines::{self, Slot};
 use crate::geo::{self, GeoData};
 use crate::hub::{self, Hub, Routing, Upstream};
 use crate::links;
@@ -158,7 +158,6 @@ pub struct NodeView {
 pub struct Status {
     pub connected: bool,
     pub mode: Option<Mode>,
-    pub tun_stack: Option<TunStack>,
     pub since_ms: Option<u64>,
     pub up: u64,
     pub down: u64,
@@ -234,25 +233,16 @@ pub struct ImportSummary {
 struct Session {
     hub: Hub,
     engines: Vec<EngineProcess>,
-    /// sing-box TUN adapter.
-    front: Option<EngineProcess>,
-    /// Per-app rules the running adapter was built with (rebuild only when they change).
-    front_apps: Vec<(Vec<String>, singbox::FrontTarget)>,
     dns_verified: bool,
     #[cfg(feature = "native-tun")]
     native: Option<crate::tun_native::NativeTun>,
     upstreams: HashMap<String, Upstream>,
     mode: Mode,
-    tun_stack: TunStack,
     lan: bool,
     system_proxy: bool,
     started_ms: u64,
-    /// sing-box adapter: SOCKS port used for the hub's "direct" traffic.
-    direct_port: Option<u16>,
-    /// Node server domains (real DNS answers inside the TUN adapter).
-    server_domains: Vec<String>,
-    /// Node server IPs (and the direct DNS server): routed around the TUN adapter, so the
-    /// engines reach their servers directly even if process detection fails (Linux).
+    /// Pinned node addresses, used by the Linux native TUN helper.
+    #[cfg(feature = "native-tun")]
     server_ips: Vec<std::net::IpAddr>,
     geo: Arc<GeoData>,
     resolver: Arc<Resolver>,
@@ -263,10 +253,7 @@ struct Session {
 }
 
 impl Session {
-    fn tun_failure(&mut self) -> Option<String> {
-        if let Some(status) = self.front.as_mut().and_then(EngineProcess::exited) {
-            return Some(format!("TUN adapter exited ({status})"));
-        }
+    fn tun_failure(&self) -> Option<String> {
         #[cfg(feature = "native-tun")]
         if self.native.as_ref().is_some_and(|t| !t.is_running()) {
             return Some("Native TUN stopped".into());
@@ -276,12 +263,9 @@ impl Session {
 
     fn tun_up(&self) -> bool {
         #[cfg(feature = "native-tun")]
-        {
-            if self.native.is_some() {
-                return true;
-            }
-        }
-        self.front.is_some()
+        return self.native.is_some();
+        #[cfg(not(feature = "native-tun"))]
+        false
     }
 }
 
@@ -289,6 +273,15 @@ struct Inner {
     state: State,
     session: Option<Session>,
     latency: HashMap<String, Latency>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RoutePreviewRequest {
+    pub host: String,
+    pub port: u16,
+    pub application: Option<String>,
+    pub rules: Vec<Rule>,
+    pub final_target: String,
 }
 
 pub struct Controller {
@@ -332,7 +325,7 @@ const KILL_FLAG: &str = "killswitch.armed";
 /// Where the kill switch works: TUN on Windows (WFP filters, both stacks) and on Linux with
 /// Mosaic's own stack (the held interface). Android has it built in (system VPN settings).
 fn kill_switch_supported(settings: &Settings) -> bool {
-    settings.mode == Mode::Tun && (cfg!(windows) || (cfg!(target_os = "linux") && settings.tun_stack == TunStack::Native))
+    settings.mode == Mode::Tun && cfg!(any(windows, target_os = "linux"))
 }
 
 /// Linux, at start: what the kill switch left behind (if anything) and whether it still blocks.
@@ -429,7 +422,6 @@ fn routing_for(st: &State, s: &Session) -> Routing {
         final_target: st.settings.final_target.clone(),
         selected: st.selected.clone(),
         upstreams: s.upstreams.clone(),
-        direct_via: s.direct_port,
         geo: s.geo.clone(),
         strategy: st.settings.domain_strategy,
         resolver: s.resolver.clone(),
@@ -437,31 +429,12 @@ fn routing_for(st: &State, s: &Session) -> Routing {
         ip_rule_dns: st.settings.ip_rule_dns,
         remote_cache: s.remote_cache.clone(),
         webrtc_guard: st.settings.webrtc_protection && s.mode == Mode::Tun,
+        block_quic: st.settings.block_quic && s.mode == Mode::Tun,
         logs: Some(s.logs.clone()),
     }
 }
 
-/// Per-application rules translated for the sing-box TUN adapter.
-fn app_rules(st: &State, s: &Session) -> Vec<(Vec<String>, singbox::FrontTarget)> {
-    st.rules
-        .iter()
-        .filter(|r| r.enabled && r.kind == RuleKind::ProcessName)
-        .map(|r| {
-            let names: Vec<String> = r.value.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
-            let target = match r.target.as_str() {
-                "direct" => singbox::FrontTarget::Direct,
-                "block" => singbox::FrontTarget::Block,
-                "proxy" => singbox::FrontTarget::Hub,
-                other => match other.strip_prefix("node:").and_then(|id| s.upstreams.get(id)) {
-                    Some(u) => singbox::FrontTarget::Socks(u.port),
-                    None => singbox::FrontTarget::Block,
-                },
-            };
-            (names, target)
-        })
-        .collect()
-}
-
+#[cfg(feature = "native-tun")]
 fn server_domains(nodes: &[Node]) -> Vec<String> {
     let mut v: Vec<String> = nodes
         .iter()
@@ -826,7 +799,6 @@ impl Controller {
         let status = Status {
             connected: s.is_some(),
             mode: s.map(|s| s.mode),
-            tun_stack: s.filter(|s| s.mode == Mode::Tun).map(|s| s.tun_stack),
             since_ms: s.map(|s| s.started_ms),
             up: self.stats.up.load(Relaxed),
             down: self.stats.down.load(Relaxed),
@@ -852,7 +824,7 @@ impl Controller {
                 path: engines::find(k).map(|p| p.display().to_string()),
                 running: s.map_or(false, |s| s.engines.iter().any(|p| p.kind == k)),
                 pids: s
-                    .map(|s| s.engines.iter().chain(s.front.iter()).filter(|p| p.kind == k).filter_map(|p| p.pid).collect())
+                    .map(|s| s.engines.iter().filter(|p| p.kind == k).filter_map(|p| p.pid).collect())
                     .unwrap_or_default(),
                 nodes: s.map_or(0, |s| s.upstreams.values().filter(|u| u.engine == k).count()),
             })
@@ -918,8 +890,8 @@ impl Controller {
         let _ = writeln!(r, "\n## Status");
         let _ = writeln!(
             r,
-            "connected: {} · mode {:?} · TUN stack {:?} · TUN up {} · system proxy {} · DNS protected {}",
-            st.connected, st.mode, st.tun_stack, st.tun, st.system_proxy, st.dns_protected
+            "connected: {} · mode {:?} · TUN up {} · system proxy {} · DNS protected {}",
+            st.connected, st.mode, st.tun, st.system_proxy, st.dns_protected
         );
         let _ = writeln!(r, "health: {} {:?} {}", st.health.state, st.health.ms, st.health.error.clone().unwrap_or_default());
         for rt in &st.routes {
@@ -973,7 +945,7 @@ impl Controller {
         }
         let _ = writeln!(r, "rules: {}", kinds.iter().map(|(k, n)| format!("{k} ×{n}")).collect::<Vec<_>>().join(", "));
         let _ = writeln!(r, "\n## Kill switch and routes");
-        let _ = writeln!(r, "marker: {} · setting {} · mode {:?} · stack {:?}", self.dir.join(KILL_FLAG).exists(), snap.settings.kill_switch, snap.settings.mode, snap.settings.tun_stack);
+        let _ = writeln!(r, "marker: {} · setting {} · mode {:?}", self.dir.join(KILL_FLAG).exists(), snap.settings.kill_switch, snap.settings.mode);
         #[cfg(target_os = "linux")]
         {
             let _ = writeln!(r, "{}", crate::linux_tun::route_check().summary());
@@ -1261,6 +1233,43 @@ impl Controller {
 
     // ------------------------------------------------------------ rules & settings
 
+    pub async fn preview_route(&self, request: RoutePreviewRequest) -> Result<hub::RoutePreview, String> {
+        let input = request.host.trim();
+        let host = input.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(input);
+        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+        let is_domain = input == host && host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        });
+        if host.len() > 253 || (!is_ip && !is_domain) || request.port == 0 {
+            return Err("Enter a domain or IP address and a port between 1 and 65535".into());
+        }
+        let application = request.application.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_ascii_lowercase);
+        let mut routing = Routing::basic(request.rules, &request.final_target);
+        {
+            let g = self.inner.lock().await;
+            let st = &g.state;
+            routing.strategy = st.settings.domain_strategy;
+            routing.selected = st.selected.as_ref().filter(|id| st.nodes.iter().any(|n| &n.id == *id))
+                .cloned().or_else(|| st.nodes.first().map(|n| n.id.clone()));
+            // Preview the configured node rather than its current connection or latency.
+            routing.upstreams = st.nodes.iter().filter_map(|n| {
+                let engine = n.effective_engine().ok()?;
+                Some((n.id.clone(), Upstream { port: 0, name: n.name.clone(), engine, udp: n.protocol.udp() }))
+            }).collect();
+        }
+        let (ip, site) = rules::geo_codes(&routing.rules);
+        let (data, warnings) = if ip.is_empty() && site.is_empty() {
+            (GeoData::default(), Vec::new())
+        } else {
+            tokio::task::spawn_blocking(move || geo::load(&ip, &site)).await.map_err(|e| e.to_string())?
+        };
+        routing.geo = Arc::new(data);
+        let mut result = routing.preview(host, request.port, application.as_deref());
+        result.geo_warnings = warnings;
+        Ok(result)
+    }
+
     pub async fn set_rules(&self, rules: Vec<Rule>, final_target: String) -> Result<(), String> {
         let mut g = self.inner.lock().await;
         g.state.rules = rules;
@@ -1291,11 +1300,6 @@ impl Controller {
         if let (Some(s), Some(geo)) = (inner.session.as_mut(), geo) {
             s.geo = geo;
             s.hub.update(routing_for(&inner.state, s));
-            if s.front.is_some() && app_rules(&inner.state, s) != s.front_apps {
-                self.logs.push("[hub] rules by application changed — reconnecting the TUN adapter");
-                self.drop_session_locked(inner).await;
-                return self.connect_locked(inner).await;
-            }
             self.logs.push("[hub] rules applied");
         }
         Ok(())
@@ -1824,14 +1828,11 @@ impl Controller {
             inner.session.is_some()
                 && (old.mode != new.mode
                     || old.listen_port != new.listen_port
-                    || old.block_quic != new.block_quic
-                    || old.tun_stack != new.tun_stack
                     || old.direct_dns != new.direct_dns
                     || old.dns_leak_protection != new.dns_leak_protection
                     || old.allow_lan != new.allow_lan
                     || (new.allow_lan && old.lan_password != new.lan_password)
-                    || old.kill_switch != new.kill_switch
-                    || (new.mode == Mode::Tun && old.remote_dns != new.remote_dns && new.tun_stack == TunStack::Singbox))
+                    || old.kill_switch != new.kill_switch)
         };
         if restart {
             self.drop_session().await;
@@ -1851,7 +1852,7 @@ impl Controller {
         })?;
         let cfg = engines::compile(kind, slots)?;
         let path = self.write_config(kind.slug(), &cfg)?;
-        let mut p = EngineProcess::spawn(kind, "engine", &exe, &path, self.logs.clone()).await?;
+        let mut p = EngineProcess::spawn(kind, &exe, &path, self.logs.clone()).await?;
         let ports: Vec<u16> = slots.iter().map(|(_, port)| *port).collect();
         if let Err(e) = p.wait_ports(&ports, Duration::from_secs(8)).await {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1900,51 +1901,6 @@ impl Controller {
             return Err(errors.join("\n"));
         }
         Ok((procs, upstreams))
-    }
-
-    async fn start_front(
-        &self,
-        hub_port: u16,
-        direct_port: u16,
-        domains: &[String],
-        server_ips: &[std::net::IpAddr],
-        settings: &Settings,
-        apps: &[(Vec<String>, singbox::FrontTarget)],
-    ) -> Result<EngineProcess, String> {
-        #[cfg(target_os = "linux")]
-        let exe = crate::linux::tun_binary()?;
-        #[cfg(not(target_os = "linux"))]
-        let exe = engines::find(EngineKind::Singbox).ok_or("TUN mode needs sing-box in the engines folder")?;
-        let mut procs: Vec<String> = vec![EngineKind::Xray.exe_name().into(), EngineKind::Singbox.exe_name().into()];
-        if let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())) {
-            procs.push(name);
-        }
-        let dns = if settings.direct_dns.trim().is_empty() { "8.8.8.8" } else { settings.direct_dns.trim() };
-        let dns = dns.split(':').next().unwrap_or("8.8.8.8");
-        let remote = resolver::parse_dns_server(&settings.remote_dns, "1.1.1.1:53");
-        let cfg = singbox::compile_tun(hub_port, direct_port, &procs, domains, server_ips, dns, &remote.ip().to_string(), settings.block_quic, apps, true);
-        let path = self.write_config("tun", &cfg)?;
-        let process = self.try_front(&exe, &path, direct_port).await?;
-        self.logs.push("[hub] TUN interface 'Mosaic' is up (sing-box adapter)");
-        Ok(process)
-    }
-
-    async fn try_front(&self, exe: &std::path::Path, path: &std::path::Path, direct_port: u16) -> Result<EngineProcess, String> {
-        let mut p = EngineProcess::spawn(EngineKind::Singbox, "tun", exe, path, self.logs.clone()).await?;
-        if let Err(e) = p.wait_ports(&[direct_port], Duration::from_secs(8)).await {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let msg = self.engine_error(format!("TUN adapter failed to start: {e}"), "sing-box/tun");
-            p.stop().await;
-            return Err(msg);
-        }
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Some(st) = p.exited() {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                return Err(self.engine_error(format!("TUN adapter exited ({st})"), "sing-box/tun"));
-            }
-        }
-        Ok(p)
     }
 
     /// Current connect step, without taking the controller lock.
@@ -2079,23 +2035,14 @@ impl Controller {
         fix_selection(&mut g.state);
         let mut settings = g.state.settings.clone();
         if cfg!(target_os = "android") {
-            // Android: the TUN is always Mosaic's own stack on the VpnService interface,
-            // and there is no system proxy to set.
-            settings.tun_stack = TunStack::Native;
+            // Android has no system proxy to set.
             if settings.mode == Mode::SystemProxy {
                 settings.mode = Mode::Tun;
             }
         }
         let tun = settings.mode == Mode::Tun;
-        // Kill switch on, but with a TUN that cannot hold it: refuse (fail-closed) — otherwise
-        // the switch looks on while nothing would be blocked if Mosaic stopped.
-        if tun && settings.kill_switch && !cfg!(target_os = "android") && !kill_switch_supported(&settings) {
-            let e = "the kill switch works on Linux only with Mosaic's own TUN stack, not with the sing-box adapter";
-            self.logs.error(format!("[killswitch] cannot connect: {e}"));
-            return Err(format!(
-                "Kill switch: {e}.\n\nNot connected, so that nothing leaks unnoticed. In Settings choose “TUN implementation: Mosaic TUN”, \
-                 or turn the kill switch off."
-            ));
+        if tun && !cfg!(feature = "native-tun") {
+            return Err("TUN mode requires a build with native-tun enabled".into());
         }
         #[cfg(target_os = "linux")]
         if sys::is_admin() {
@@ -2104,11 +2051,7 @@ impl Controller {
         #[cfg(target_os = "linux")]
         if tun {
             // Check administrator-installed executables before changing routes.
-            let exe = if settings.tun_stack == TunStack::Native {
-                crate::linux_tun::helper_binary()?
-            } else {
-                crate::linux::tun_binary()?
-            };
+            let exe = crate::linux_tun::helper_binary()?;
             if !sys::is_admin() && !crate::linux::has_caps(&exe) {
                 self.logs.push("[hub] asking for permission to create the TUN interface (one-time)…");
                 tokio::task::spawn_blocking(move || crate::linux::grant_tun(&exe))
@@ -2119,9 +2062,6 @@ impl Controller {
         }
         if tun && !self.admin {
             return Err("TUN mode requires running Mosaic as administrator".into());
-        }
-        if tun && settings.tun_stack == TunStack::Native && !cfg!(feature = "native-tun") {
-            return Err("This build has no native TUN stack. Switch the TUN stack to sing-box in Settings, or use the build with the native-tun feature.".into());
         }
         self.logs.push("[hub] connecting…");
         {
@@ -2137,10 +2077,9 @@ impl Controller {
                 "on in settings, not used outside TUN"
             };
             self.logs.push(format!(
-                "[hub] session: mode {:?}{} · node {node} · kill switch {ks} · WebRTC protection {} · DNS leak protection {} · \
+                "[hub] session: mode {:?} · node {node} · kill switch {ks} · WebRTC protection {} · DNS leak protection {} · \
                  block QUIC {} · LAN {} · final → {} · direct DNS {} · remote DNS {} · rules {} on · smart connect {} · verbose log {}",
                 settings.mode,
-                if tun { format!(" ({:?} stack)", settings.tun_stack) } else { String::new() },
                 on_off(settings.webrtc_protection),
                 on_off(settings.dns_leak_protection),
                 on_off(settings.block_quic),
@@ -2157,7 +2096,7 @@ impl Controller {
         // killed) is taken over only by Mosaic's own TUN; anything else must remove it first,
         // or it keeps swallowing traffic that should go direct.
         #[cfg(target_os = "linux")]
-        if !(tun && settings.tun_stack == TunStack::Native) && self.kill_armed.load(Relaxed) {
+        if !tun && self.kill_armed.load(Relaxed) {
             self.logs.push("[killswitch] removing the blocking 'Mosaic' interface left from an earlier session (this connection does not use Mosaic's TUN stack)");
             self.release_kill_switch_os()?;
         }
@@ -2187,19 +2126,6 @@ impl Controller {
         }
         self.step("engines", None);
         let (engine_procs, upstreams) = self.start_engines(&engine_nodes).await?;
-        let direct_port = if tun && settings.tun_stack == TunStack::Singbox {
-            match process::alloc_ports(1) {
-                Ok(p) => Some(p[0]),
-                Err(e) => {
-                    for p in engine_procs {
-                        p.stop().await;
-                    }
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
         // In TUN modes the OS resolver would answer with fake IPs: use plain DNS.
         let resolver = Arc::new(if tun { Resolver::udp_from_setting(&settings.direct_dns) } else { Resolver::system() });
         let geo = self.load_geo(&g.state.rules);
@@ -2222,19 +2148,15 @@ impl Controller {
                 }
             },
             engines: engine_procs,
-            front: None,
-            front_apps: Vec::new(),
             dns_verified: false,
             #[cfg(feature = "native-tun")]
             native: None,
             upstreams,
             mode: settings.mode,
-            tun_stack: settings.tun_stack,
             lan: settings.allow_lan,
             system_proxy: false,
             started_ms: now_ms(),
-            direct_port,
-            server_domains: server_domains(&nodes),
+            #[cfg(feature = "native-tun")]
             server_ips,
             geo,
             resolver,
@@ -2255,8 +2177,8 @@ impl Controller {
             }
         }
         self.step("route", None);
-        let res: Result<(), String> = match (settings.mode, settings.tun_stack) {
-            (Mode::SystemProxy, _) => match sys::set_system_proxy(settings.listen_port) {
+        let res: Result<(), String> = match settings.mode {
+            Mode::SystemProxy => match sys::set_system_proxy(settings.listen_port) {
                 Ok(true) => {
                     s.system_proxy = true;
                     g.state.proxy_dirty = true;
@@ -2273,7 +2195,7 @@ impl Controller {
                 }
                 Err(e) => Err(format!("Could not enable the system proxy: {e}")),
             },
-            (Mode::Proxy, _) => {
+            Mode::Proxy => {
                 let host = if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
                 self.logs.push(format!(
                     "[hub] proxy mode: set SOCKS5 or HTTP proxy {host}:{} in your apps",
@@ -2281,19 +2203,7 @@ impl Controller {
                 ));
                 Ok(())
             }
-            (Mode::Tun, TunStack::Singbox) => {
-                let dp = direct_port.unwrap_or(0);
-                let apps = app_rules(&g.state, &s);
-                match self.start_front(s.hub.port, dp, &s.server_domains, &s.server_ips, &settings, &apps).await {
-                    Ok(p) => {
-                        s.front = Some(p);
-                        s.front_apps = apps;
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            (Mode::Tun, TunStack::Native) => self.start_native(&mut s, &nodes, settings.kill_switch && kill_switch_supported(&settings)).await,
+            Mode::Tun => self.start_native(&mut s, &nodes, settings.kill_switch && kill_switch_supported(&settings)).await,
         };
         if let Err(e) = res {
             self.teardown(s).await;
@@ -2302,7 +2212,7 @@ impl Controller {
         // Linux, own TUN: check the routing table itself — the helper may have hit something
         // (another VPN, IPv6 disabled on the interface) and the browser would quietly go around.
         #[cfg(target_os = "linux")]
-        if tun && settings.tun_stack == TunStack::Native {
+        if tun {
             let c = crate::linux_tun::route_check();
             self.logs.push(format!("[tun] routes: {}", c.summary()));
             if let Some(e) = c.leak() {
@@ -2569,7 +2479,7 @@ impl Controller {
     }
 
     async fn check_session(&self, g: &mut Inner) {
-        if let Some(error) = g.session.as_mut().and_then(Session::tun_failure) {
+        if let Some(error) = g.session.as_ref().and_then(Session::tun_failure) {
             self.logs.error(format!("[tun] {error}"));
             if let Some(session) = g.session.take() {
                 self.teardown(session).await;
@@ -2584,7 +2494,6 @@ impl Controller {
         let native = s.native;
         let hub = s.hub;
         let engines = s.engines;
-        let front = s.front;
         let system_proxy = s.system_proxy;
         #[cfg(windows)]
         let dns_guard = s.dns_guard;
@@ -2598,9 +2507,6 @@ impl Controller {
         if let Some(t) = native {
             // With the kill switch in force the interface stays and keeps taking the traffic.
             t.stop(self.kill_armed.load(Relaxed)).await;
-        }
-        if let Some(f) = front {
-            f.stop().await;
         }
         for p in engines {
             p.stop().await;

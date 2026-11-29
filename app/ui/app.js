@@ -303,9 +303,8 @@ async function disconnectNow() {
 function needsRestart(a, b) {
   if (!snap.status.connected) return false;
   if (isAndroid()) return true; // the VPN service reconnects on every change
-  return a.mode !== b.mode || a.listen_port !== b.listen_port || a.block_quic !== b.block_quic || a.tun_stack !== b.tun_stack || !!a.kill_switch !== !!b.kill_switch
-    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan || a.lan_password !== b.lan_password
-    || (b.mode === 'tun' && b.tun_stack === 'singbox' && a.remote_dns !== b.remote_dns);
+  return a.mode !== b.mode || a.listen_port !== b.listen_port || !!a.kill_switch !== !!b.kill_switch
+    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan || a.lan_password !== b.lan_password;
 }
 
 /// Save settings. A change that needs a reconnect shows it (mosaic reshuffles, steps,
@@ -406,7 +405,7 @@ function renderLive() {
 function viaText(st) {
   return st.tun && isAndroid() ? t('hero.viaVpn')
     : st.tun
-    ? (st.tun_stack === 'native' ? t('hero.viaTunNative') : t('hero.viaTun')) + (['windows', 'linux'].includes(snap.platform) ? ' · ' + (st.dns_protected ? t('hero.dnsOk') : t('hero.dnsOff')) : '')
+    ? t('hero.viaTun') + (['windows', 'linux'].includes(snap.platform) ? ' · ' + (st.dns_protected ? t('hero.dnsOk') : t('hero.dnsOff')) : '')
     : st.system_proxy ? t('hero.viaProxy', st.listen_port)
     : t('hero.viaPort', (st.lan ? (snap.lan_ip || t('hero.lanAddr')) : '127.0.0.1') + ':' + st.listen_port);
 }
@@ -530,7 +529,7 @@ function renderHome() {
   const port = snap.settings.listen_port;
   $('#mode-hint').textContent = mode === 'tun' && isAndroid() ? t('hint.vpn')
     : mode === 'tun'
-    ? (!snap.is_admin ? t('hint.tunAdmin') : snap.settings.tun_stack === 'native' ? t('hint.tunNative') : t('hint.tunSingbox'))
+    ? (!snap.native_tun_available ? t('settings.tunNativeMissing') : !snap.is_admin ? t('hint.tunAdmin') : t('hint.tunNative'))
     : mode === 'proxy' ? t('hint.proxyOnly', (snap.settings.allow_lan ? (snap.lan_ip || t('hero.lanAddr')) : '127.0.0.1') + ':' + port)
     : t('hint.proxy');
 
@@ -1122,8 +1121,61 @@ function targetOptions(cur) {
   return [...base, ...nodes].map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
 }
 
+let previewRevision = 0;
+function clearRoutePreview() {
+  previewRevision++;
+  $('#route-preview-result').replaceChildren();
+}
+
+const previewForm = $('#route-preview');
+previewForm.addEventListener('input', clearRoutePreview);
+$('#rules').addEventListener('input', clearRoutePreview);
+$('#rules').addEventListener('change', clearRoutePreview);
+$('#final-target').addEventListener('change', clearRoutePreview);
+previewForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!rulesDraft) return;
+
+  const revision = ++previewRevision;
+  const result = $('#route-preview-result');
+  result.textContent = t('routePreview.running');
+  const draft = rulesDraft.rules
+    .map((rule, index) => ({ rule: { ...rule, value: rule.value.trim() }, index }))
+    .filter(({ rule }) => rule.value);
+  const request = {
+    host: $('#route-preview-host').value,
+    port: Number($('#route-preview-port').value),
+    application: $('#route-preview-app').value,
+    rules: draft.map(({ rule }) => rule),
+    final_target: rulesDraft.final,
+  };
+
+  invoke('preview_route', { request }).then(({ outcome, needs_application, geo_warnings }) => {
+    if (revision !== previewRevision) return;
+    const lines = [];
+    if (outcome) {
+      const matched = draft[outcome.rule_index];
+      const source = matched
+        ? t('routePreview.matched', matched.index + 1, t('kind.' + matched.rule.kind), matched.rule.value)
+        : t('rules.final');
+      const outbound = outcome.outbound === 'node'
+        ? t('target.node', outcome.node + ' · ' + engineName(outcome.engine))
+        : t(outcome.outbound === 'unavailable' ? 'routePreview.unavailable' : 'target.' + outcome.outbound);
+      lines.push(t('routePreview.result', source, outbound));
+    } else {
+      lines.push(t('routePreview.dns'));
+    }
+    if (needs_application) lines.push(t('routePreview.appNeeded'));
+    lines.push(...geo_warnings);
+    result.textContent = lines.join('\n');
+  }).catch((error) => {
+    if (revision === previewRevision) result.textContent = String(error);
+  });
+});
+
 function renderRules() {
   if (!snap) return;
+  clearRoutePreview();
   if (!rulesDraft) rulesDraft = { rules: JSON.parse(JSON.stringify(snap.rules)), final: snap.settings.final_target };
   $('#final-target').innerHTML = targetOptions(rulesDraft.final);
   $('#rules').innerHTML = rulesDraft.rules.map((r, i) => `
@@ -1772,11 +1824,9 @@ function renderKsNote() {
   const el = $('#ks-note');
   if (!el || !snap) return;
   const s = snap.settings, ks = snap.status.kill_switch;
-  const stack = $('#set-tunstack') ? $('#set-tunstack').value : s.tun_stack;
   let note = '';
   if (ks === 'armed') note = t('ks.noteArmed');
   else if (ks === 'blocking') note = t('ks.noteBlocking');
-  else if (snap.platform === 'linux' && stack !== 'native') note = t('ks.noteLinuxStack');
   else if ((s.mode || 'system_proxy') !== 'tun') note = t('ks.noteTunOnly');
   el.textContent = note;
   el.classList.toggle('warn', ks === 'blocking' || (snap.platform === 'linux' && stack !== 'native' && $('#set-ks').checked));
@@ -1793,7 +1843,6 @@ async function renderAndroidLockdown() {
 }
 $('#ks-open-vpn').addEventListener('click', () => invoke('open_vpn_settings').catch(() => {}));
 $('#set-ks').addEventListener('change', renderKsNote);
-$('#set-tunstack').addEventListener('change', renderKsNote);
 
 function renderSettings() {
   if (!snap) return;
@@ -1823,10 +1872,6 @@ function renderSettings() {
   $('#set-ua').value = s.user_agent;
   $('#set-dns').value = s.direct_dns || '';
   $('#set-strategy').value = s.domain_strategy || 'as_is';
-  const native = $('#set-tunstack option[value="native"]');
-  native.disabled = !snap.native_tun_available;
-  native.textContent = snap.native_tun_available ? t('settings.tunNative') : t('settings.tunNativeMissing');
-  $('#set-tunstack').value = s.tun_stack || 'singbox';
   $('#set-info').innerHTML = t('settings.info', esc(snap.data_dir), snap.is_admin ? t('yes') : t('no'));
 }
 $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
@@ -1853,7 +1898,6 @@ $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, a
     user_agent: $('#set-ua').value.trim(),
     direct_dns: $('#set-dns').value.trim() || '8.8.8.8',
     domain_strategy: $('#set-strategy').value,
-    tun_stack: $('#set-tunstack').value,
   };
   await applyChange(s, t('settings.title'));
   const l = pickLang(snap.settings.ui_language);

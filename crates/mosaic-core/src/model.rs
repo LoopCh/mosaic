@@ -422,17 +422,6 @@ pub enum IpRuleDns {
     Local,
 }
 
-/// Which implementation provides TUN mode.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TunStack {
-    /// sing-box as the TUN adapter, routing still in the hub (stable).
-    #[default]
-    Singbox,
-    /// Mosaic's own TUN stack (experimental, needs the `native-tun` build).
-    Native,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -445,7 +434,6 @@ pub struct Settings {
     /// Plain DNS used in TUN mode for node server names and direct traffic.
     pub direct_dns: String,
     pub domain_strategy: DomainStrategy,
-    pub tun_stack: TunStack,
     /// "auto", "en", "ru" … — used only by the UI.
     pub ui_language: String,
     /// Windows: block DNS outside the TUN interface while TUN is up.
@@ -494,7 +482,6 @@ impl Default for Settings {
             user_agent: "Mosaic/0.1 (v2rayN-compatible)".into(),
             direct_dns: "8.8.8.8".into(),
             domain_strategy: DomainStrategy::AsIs,
-            tun_stack: if cfg!(target_os = "linux") { TunStack::Native } else { TunStack::Singbox },
             ui_language: "auto".into(),
             dns_leak_protection: true,
             remote_dns: "1.1.1.1".into(),
@@ -559,5 +546,26 @@ impl Default for State {
             selected: None,
             proxy_dirty: false,
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tun_adapter_setting_keeps_tun_mode() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "mode": "tun",
+            "tun_stack": "singbox",
+            "listen_port": 8000,
+            "kill_switch": true
+        })).unwrap();
+
+        assert_eq!(settings.mode, Mode::Tun);
+        assert_eq!(settings.listen_port, 8000);
+        assert!(settings.kill_switch);
+        assert!(serde_json::to_value(settings).unwrap().get("tun_stack").is_none());
     }
 }

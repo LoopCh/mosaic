@@ -32,8 +32,7 @@ mosaic-cli import "vless://…"      mosaic-cli sub https://example.com/sub
 mosaic-cli list                     mosaic-cli test
 mosaic-cli run                      # system proxy, Ctrl+C to quit
 mosaic-cli run --proxy-only         # local proxy only
-mosaic-cli run --tun                # TUN via the sing-box adapter (admin console)
-mosaic-cli run --tun --native       # native TUN (native-tun build, admin console)
+mosaic-cli run --tun                # native Rust TUN (native-tun build, admin console on Windows)
 ```
 
 
@@ -63,10 +62,8 @@ the system helper `cap_net_admin`. Administrators of shared systems can restrict
 the helper through its group and file permissions. For DNS setup, Mosaic verifies the system
 resolver before reporting a protected connection.
 
-To use the optional sing-box TUN adapter on Linux, the administrator must install a trusted
-sing-box binary at `/usr/local/libexec/mosaic/sing-box-tun` and explicitly grant its network
-capabilities to the users authorized to run it. The administrator also controls the adapter's
-access to systemd-resolved. Ordinary proxy engines continue to run from the user profile.
+TUN uses Mosaic's Rust stack. Existing settings from the sing-box adapter keep their TUN mode
+and use Mosaic TUN on the next connection. Xray and sing-box continue to serve as proxy engines.
 
 Upgrades from older Linux releases may leave the Mosaic-generated policy at
 `/etc/polkit-1/rules.d/49-mosaic.rules` and file capabilities on `mosaic-tun-helper` and

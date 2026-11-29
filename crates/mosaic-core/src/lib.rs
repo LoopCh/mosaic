@@ -8,7 +8,7 @@
 //! * `udp`     — UDP ASSOCIATE inbound and per-flow UDP relays
 //! * `geo`     — geoip.dat / geosite.dat reader
 //! * `dns`, `resolver`, `sniff`, `net` — helpers for TUN modes
-//! * `tun_native` — Mosaic's own TUN stack (feature `native-tun`, experimental)
+//! * `tun_native` — Mosaic's own TUN stack (feature `native-tun`)
 //! * `controller` — glues everything together; this is what the UI and CLI call
 //! * `api`     — the UI commands as one JSON entry point (used by the Android app)
 

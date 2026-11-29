@@ -192,11 +192,6 @@ pub(crate) fn system_binary(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn tun_binary() -> Result<PathBuf, String> {
-    system_binary(Path::new("/usr/local/libexec/mosaic/sing-box-tun"))
-        .map_err(|e| format!("Install the system sing-box TUN adapter as described in docs/BUILDING.md, or select Mosaic TUN: {e}"))
-}
-
 /// True if `exe` carries file capabilities (set by `grant_tun`).
 pub fn has_caps(exe: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -206,12 +201,11 @@ pub fn has_caps(exe: &Path) -> bool {
     n > 0
 }
 
-/// Only the packaged helper can be enabled from the UI. A third-party privileged
-/// adapter must be provisioned and authorized by the administrator.
+/// Only the packaged native TUN helper can receive capabilities from the UI.
 pub fn grant_tun(exe: &Path) -> Result<(), String> {
     let helper = crate::linux_tun::helper_binary()?;
     if exe != helper {
-        return Err("The administrator must grant the installed sing-box TUN adapter its network capabilities".into());
+        return Err("Only the installed Mosaic TUN helper can receive network capabilities".into());
     }
     let pkexec = system_binary(Path::new("/usr/bin/pkexec"))?;
     let setcap = ["/usr/sbin/setcap", "/usr/bin/setcap"].iter()

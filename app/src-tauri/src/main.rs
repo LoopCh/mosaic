@@ -85,6 +85,14 @@ async fn set_node_engine(ctl: Ctl<'_>, id: String, engine: EngineChoice) -> Resu
 }
 
 #[tauri::command]
+async fn preview_route(
+    ctl: Ctl<'_>,
+    request: mosaic_core::controller::RoutePreviewRequest,
+) -> Result<mosaic_core::hub::RoutePreview, String> {
+    ctl.preview_route(request).await
+}
+
+#[tauri::command]
 async fn set_rules(ctl: Ctl<'_>, rules: Vec<Rule>, final_target: String) -> Result<(), String> {
     ctl.set_rules(rules, final_target).await
 }
@@ -476,6 +484,7 @@ fn main() {
             set_node_engine,
             update_node,
             set_rules,
+            preview_route,
             set_settings,
             set_smart,
             check_engine_updates,

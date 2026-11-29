@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use mosaic_core::model::{EngineChoice, Mode, TunStack};
+use mosaic_core::model::{EngineChoice, Mode};
 use mosaic_core::Controller;
 
 const HELP: &str = "mosaic-cli — Mosaic without the UI
@@ -15,7 +15,7 @@ const HELP: &str = "mosaic-cli — Mosaic without the UI
   select <n>                 select the active node
   engine <n> <auto|xray|singbox>   choose the engine for a node
   test                       latency test for all nodes
-  run [--tun [--native] | --proxy-only]   connect and run until Ctrl+C
+  run [--tun | --proxy-only]   connect and run until Ctrl+C
   config                     where settings and generated configs live
 ";
 
@@ -127,7 +127,6 @@ async fn run(ctl: &Controller, args: &[String]) -> Result<(), String> {
             } else {
                 Mode::SystemProxy
             };
-            settings.tun_stack = if args.iter().any(|a| a == "--native") { TunStack::Native } else { TunStack::Singbox };
             ctl.set_settings(settings).await?;
             ctl.connect().await?;
             println!("connected, Ctrl+C to quit");

@@ -705,3 +705,14 @@ select { cursor: pointer; }
   #conn-table .c-up { display: none; }
   #conn-table td.c-dest { max-width: 128px; }
 }
+
+.route-preview { margin-bottom: 16px; padding: 16px; }
+.route-preview h2 { margin: 0; }
+.route-preview-fields { display: grid; grid-template-columns: minmax(0, 2fr) 95px minmax(0, 1fr) auto; gap: 10px; align-items: end; }
+.route-preview-fields label { display: grid; gap: 5px; min-width: 0; }
+.route-preview-fields input { min-width: 0; width: 100%; }
+.route-preview-result { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.route-preview-result:empty { display: none; }
+@media (max-width: 620px) {
+  .route-preview-fields { grid-template-columns: minmax(0, 1fr) auto; }
+}

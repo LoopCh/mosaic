@@ -574,9 +574,15 @@ $('#hero-actions').addEventListener('click', async (e) => {
     case 'disconnect': return disconnectNow();
     case 'add': show('nodes'); $('#import-panel').classList.remove('hidden'); return;
     case 'pick': return nodeSheet();
-    case 'smart': await invoke('set_smart', { on: true }); snap = await invoke('snapshot'); toast(t('smart.on'), 'ok', 3000); return renderLive();
-    case 'smart-connect': await invoke('set_smart', { on: true }); snap = await invoke('snapshot'); return connectNow();
-    case 'subs': return withBusy(b, async () => { await invoke('update_subscriptions'); snap = await invoke('snapshot'); toast(t('settings.saved'), 'ok', 2000); });
+    case 'smart': return withBusy(b, async () => {
+      await invoke('set_smart', { on: true });
+      snap = await invoke('snapshot'); toast(t('smart.on'), 'ok', 3000); renderLive();
+    });
+    case 'smart-connect': return withBusy(b, async () => {
+      await invoke('set_smart', { on: true });
+      snap = await invoke('snapshot'); await connectNow();
+    });
+    case 'subs': return withBusy(b, updateSubscriptions);
     case 'logs': return show('logs');
     case 'rules': return show('rules');
     case 'recheck':
@@ -754,12 +760,13 @@ function nodeSheet() {
   const close = () => { wrap.remove(); document.removeEventListener('keydown', onKey); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   $('.ns-filter', wrap).addEventListener('input', draw);
-  $('.ns-smart', wrap).addEventListener('change', async (e) => {
-    await invoke('set_smart', { on: e.target.checked });
+  $('.ns-smart', wrap).addEventListener('change', (e) => withBusy(e.currentTarget, async () => {
+    try { await invoke('set_smart', { on: e.target.checked }); }
+    catch (error) { e.target.checked = !!snap.settings.smart_connect; throw error; }
     snap = await invoke('snapshot');
     toast(e.target.checked ? t('smart.on') : t('toast.smartOff'), 'ok', 2500);
     draw(); renderLive();
-  });
+  }));
   wrap.addEventListener('click', async (e) => {
     if (e.target === wrap || e.target.closest('[data-a="close"]')) return close();
     const test = e.target.closest('[data-a="test"]');
@@ -1116,7 +1123,8 @@ $('#node-sort').addEventListener('change', (e) => {
 });
 $('#node-filter').addEventListener('input', () => renderNodes());
 $('#smart-toggle').addEventListener('change', (e) => withBusy(null, async () => {
-  await invoke('set_smart', { on: e.target.checked });
+  try { await invoke('set_smart', { on: e.target.checked }); }
+  catch (error) { e.target.checked = !!snap.settings.smart_connect; throw error; }
   snap = await invoke('snapshot'); nodesKey = ''; renderNodes();
   if (e.target.checked) toast(t('smart.on'), 'ok', 3500);
 }));
@@ -1182,11 +1190,15 @@ $('#btn-test').addEventListener('click', (e) => {
     snap = await invoke('snapshot'); nodesKey = ''; renderNodes();
   });
 });
-$('#btn-update-subs').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
+async function updateSubscriptions() {
   const res = await invoke('update_subscriptions');
   toast(t('nodes.subsResult', res.added, res.updated) + (res.errors.length ? `\n${res.errors.slice(0, 4).join('\n')}` : ''), res.errors.length ? 'error' : 'ok');
-  snap = await invoke('snapshot'); nodesKey = ''; renderNodes();
-}));
+  snap = await invoke('snapshot');
+  nodesKey = '';
+  renderNodes();
+  renderLive();
+}
+$('#btn-update-subs').addEventListener('click', (e) => withBusy(e.currentTarget, updateSubscriptions));
 
 // ------------------------------------------------------------------ rules
 const KINDS = ['domain_suffix', 'domain', 'domain_keyword', 'process_name', 'ip_cidr', 'geoip', 'geosite', 'port'];

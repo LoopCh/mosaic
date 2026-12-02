@@ -39,7 +39,7 @@ async fn disconnect(ctl: Ctl<'_>) -> Result<(), String> {
 
 #[tauri::command]
 async fn import_text(ctl: Ctl<'_>, text: String) -> Result<ImportSummary, String> {
-    Ok(ctl.import_text(&text).await)
+    ctl.import_text(&text).await
 }
 
 #[tauri::command]
@@ -59,14 +59,12 @@ async fn update_subscription(ctl: Ctl<'_>, url: String) -> Result<ImportSummary,
 
 #[tauri::command]
 async fn remove_subscription(ctl: Ctl<'_>, url: String) -> Result<(), String> {
-    ctl.remove_subscription(&url).await;
-    Ok(())
+    ctl.remove_subscription(&url).await
 }
 
 #[tauri::command]
 async fn remove_node(ctl: Ctl<'_>, id: String) -> Result<(), String> {
-    ctl.remove_node(&id).await;
-    Ok(())
+    ctl.remove_node(&id).await
 }
 
 #[tauri::command]
@@ -149,8 +147,7 @@ fn open_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn set_smart(ctl: Ctl<'_>, on: bool) -> Result<(), String> {
-    ctl.set_smart(on).await;
-    Ok(())
+    ctl.set_smart(on).await
 }
 
 #[tauri::command]
@@ -419,7 +416,7 @@ fn on_menu(app: &AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let on = !ctl.settings().await.smart_connect;
-                ctl.set_smart(on).await;
+                let _ = ctl.set_smart(on).await; // The controller logs persistence errors.
                 refresh_tray(&app, &ctl, "").await;
             });
         }

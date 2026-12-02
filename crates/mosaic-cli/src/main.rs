@@ -51,7 +51,7 @@ async fn run(ctl: &Controller, args: &[String]) -> Result<(), String> {
                 Ok(t) => t,
                 Err(_) => arg.clone(),
             };
-            let s = ctl.import_text(&text).await;
+            let s = ctl.import_text(&text).await?;
             println!("added: {}, updated: {}", s.added, s.updated);
             for e in s.errors {
                 println!("  skipped: {e}");

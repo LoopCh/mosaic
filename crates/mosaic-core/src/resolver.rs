@@ -110,11 +110,13 @@ impl Resolver {
         let ips: Vec<IpAddr> = match self.upstream {
             Upstream::System => tokio::net::lookup_host((key.as_str(), 0)).await?.map(|a| a.ip()).collect(),
             Upstream::Udp(server) => {
-                let mut v = query(server, &key, dns::TYPE_A).await?;
-                if v.is_empty() {
-                    v = query(server, &key, dns::TYPE_AAAA).await?;
+                let ipv4 = query(server, &key, dns::TYPE_A).await;
+                if ipv4.as_ref().is_ok_and(|addrs| !addrs.is_empty()) {
+                    ipv4?
+                } else {
+                    let ipv6 = query(server, &key, dns::TYPE_AAAA).await?;
+                    if ipv6.is_empty() { ipv4? } else { ipv6 }
                 }
-                v
             }
         };
         if ips.is_empty() {
@@ -187,6 +189,28 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, UdpSocket};
+
+    #[tokio::test]
+    async fn a_query_failure_still_allows_an_ipv6_answer() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Resolver::udp(udp.local_addr().unwrap());
+        let expected = "2001:db8::10".parse().unwrap();
+        let fixture = async {
+            let mut datagram = [0; 512];
+            for qtype in [dns::TYPE_A, dns::TYPE_AAAA] {
+                let (len, client) = udp.recv_from(&mut datagram).await.unwrap();
+                let (_, question, end) = dns::parse_query(&datagram[..len]).unwrap();
+                assert_eq!(question.qtype, qtype);
+                let (answers, rcode) = if qtype == dns::TYPE_A { (&[][..], 2) } else { (std::slice::from_ref(&expected), 0) };
+                let reply = dns::build_response(&datagram[..len], end, qtype, answers, 60, rcode);
+                udp.send_to(&reply, client).await.unwrap();
+            }
+        };
+        let (_, actual) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(fixture, resolver.resolve("ipv6.example"))
+        }).await.unwrap();
+        assert_eq!(actual.unwrap(), vec![expected]);
+    }
 
     #[tokio::test]
     async fn truncated_direct_dns_uses_tcp_on_the_same_server() {

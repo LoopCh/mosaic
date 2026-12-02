@@ -1,7 +1,7 @@
 //! The controller owns state, the running session (hub + engines + TUN) and
 //! is the only API the UI and CLI talk to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
@@ -273,6 +273,7 @@ struct Inner {
     state: State,
     session: Option<Session>,
     latency: HashMap<String, Latency>,
+    subscription_requests: HashMap<String, Arc<()>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -676,7 +677,7 @@ impl Controller {
             logs.push("[killswitch] the last session did not end normally: the block (firewall filters) stays until you connect or press “Unblock”");
         }
         Self {
-            inner: Mutex::new(Inner { state, session: None, latency: HashMap::new() }),
+            inner: Mutex::new(Inner { state, session: None, latency: HashMap::new(), subscription_requests: HashMap::new() }),
             engine_update: Mutex::new(()),
             stats,
             logs,
@@ -752,14 +753,46 @@ impl Controller {
         };
         if g.state.settings.mode != wanted {
             g.state.settings.mode = wanted;
-            self.save(&g.state);
+            let _ = self.save(&g.state);
         }
     }
 
-    fn save(&self, st: &State) {
-        if let Err(e) = store::save_state(&self.dir, st) {
-            self.logs.push(format!("[hub] could not save settings: {e}"));
+    fn save(&self, st: &State) -> Result<(), String> {
+        store::save_state(&self.dir, st).map_err(|e| {
+            let error = format!("Could not save settings: {e}");
+            self.logs.error(format!("[settings] {error}"));
+            error
+        })
+    }
+
+    fn commit_state(&self, inner: &mut Inner, state: State) -> Result<(), String> {
+        self.save(&state)?;
+        inner.state = state;
+        Ok(())
+    }
+
+    fn commit_node_changes(&self, inner: &mut Inner, mut state: State) -> Result<(), String> {
+        let selection_changed = state.selected != inner.state.selected;
+        if selection_changed {
+            if let Some(session) = &inner.session {
+                if let Some(node) = state.nodes.iter().find(|n| session.upstreams.contains_key(&n.id)) {
+                    state.selected = Some(node.id.clone());
+                }
+            }
         }
+        self.commit_state(inner, state)?;
+        let ids: HashSet<&str> = inner.state.nodes.iter().map(|n| n.id.as_str()).collect();
+        inner.latency.retain(|id, _| ids.contains(id.as_str()));
+        self.route_health.lock().unwrap().retain(|id, _| ids.contains(id.as_str()));
+        if let Some(session) = inner.session.as_mut() {
+            session.upstreams.retain(|id, _| ids.contains(id.as_str()));
+            session.hub.update(routing_for(&inner.state, session));
+            if selection_changed {
+                self.set_health("unknown", None, None);
+                self.check_kick.store(true, Relaxed);
+            }
+        }
+        Ok(())
     }
 
     fn write_config(&self, name: &str, cfg: &Value) -> Result<PathBuf, String> {
@@ -1034,15 +1067,16 @@ impl Controller {
 
     // ------------------------------------------------------------ nodes & subscriptions
 
-    pub async fn import_text(&self, text: &str) -> ImportSummary {
+    pub async fn import_text(&self, text: &str) -> Result<ImportSummary, String> {
         let res = links::parse_text(text);
         let mut g = self.inner.lock().await;
-        let (added, updated) = merge_nodes(&mut g.state, res.nodes, None);
-        self.save(&g.state);
+        let mut state = g.state.clone();
+        let (added, updated) = merge_nodes(&mut state, res.nodes, None);
+        self.commit_state(&mut g, state)?;
         if g.session.is_some() && added > 0 {
             self.logs.push("[hub] new nodes become available after reconnecting");
         }
-        ImportSummary { added, updated, errors: res.errors }
+        Ok(ImportSummary { added, updated, errors: res.errors })
     }
 
     pub async fn add_subscription(&self, url: &str) -> Result<ImportSummary, String> {
@@ -1050,12 +1084,25 @@ impl Controller {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("A subscription URL must start with http:// or https://".into());
         }
-        {
+        self.refresh_subscription(&url, true).await
+    }
+
+    pub async fn update_subscription(&self, url: &str) -> Result<ImportSummary, String> {
+        self.refresh_subscription(url, false).await
+    }
+
+    async fn refresh_subscription(&self, url: &str, add: bool) -> Result<ImportSummary, String> {
+        let request = Arc::new(());
+        let ua = {
             let mut g = self.inner.lock().await;
             if !g.state.subscriptions.iter().any(|s| s.url == url) {
-                g.state.subscriptions.push(Subscription {
-                    url: url.clone(),
-                    name: host_of(&url),
+                if !add {
+                    return Err("Subscription not found".into());
+                }
+                let mut state = g.state.clone();
+                state.subscriptions.push(Subscription {
+                    url: url.to_owned(),
+                    name: host_of(url),
                     upload: None,
                     download: None,
                     total: None,
@@ -1063,53 +1110,49 @@ impl Controller {
                     updated_ms: 0,
                     last_error: None,
                 });
-                self.save(&g.state);
+                self.commit_state(&mut g, state)?;
             }
-        }
-        self.update_subscription(&url).await
-    }
-
-    pub async fn update_subscription(&self, url: &str) -> Result<ImportSummary, String> {
-        let ua = self.inner.lock().await.state.settings.user_agent.clone();
+            g.subscription_requests.insert(url.to_owned(), request.clone());
+            g.state.settings.user_agent.clone()
+        };
         let fetched = fetch(url.to_string(), ua).await;
         let mut g = self.inner.lock().await;
-        let st = &mut g.state;
+        if !g.subscription_requests.get(url).is_some_and(|latest| Arc::ptr_eq(latest, &request)) {
+            return Err("Subscription changed before the download finished".into());
+        }
+        g.subscription_requests.remove(url);
+        let mut state = g.state.clone();
+        let subscription = state.subscriptions.iter_mut().find(|s| s.url == url).ok_or("Subscription not found")?;
         let fetched = match fetched {
             Ok(f) => f,
             Err(e) => {
-                if let Some(s) = st.subscriptions.iter_mut().find(|s| s.url == url) {
-                    s.last_error = Some(e.clone());
-                }
-                self.save(st);
+                subscription.last_error = Some(e.clone());
+                self.commit_state(&mut g, state)?;
                 return Err(format!("Could not download the subscription: {e}"));
             }
         };
         let res = links::parse_text(&fetched.body);
         if res.nodes.is_empty() {
             let why = res.errors.first().cloned().unwrap_or_else(|| "empty response".into());
-            if let Some(s) = st.subscriptions.iter_mut().find(|s| s.url == url) {
-                s.last_error = Some(why.clone());
-            }
-            self.save(st);
+            subscription.last_error = Some(why.clone());
+            self.commit_state(&mut g, state)?;
             return Err(format!("No supported nodes in the subscription ({why})"));
         }
-        let ids: Vec<String> = res.nodes.iter().map(|n| n.id.clone()).collect();
-        st.nodes.retain(|n| n.source.as_deref() != Some(url) || ids.contains(&n.id));
-        let (added, updated) = merge_nodes(st, res.nodes, Some(url));
-        if let Some(s) = st.subscriptions.iter_mut().find(|s| s.url == url) {
-            s.updated_ms = now_ms();
-            s.last_error = None;
-            if let Some(ui) = fetched.userinfo.as_deref().map(crate::formats::parse_userinfo) {
-                s.upload = ui.upload;
-                s.download = ui.download;
-                s.total = ui.total;
-                s.expire = ui.expire;
-            }
-            if let Some(t) = fetched.title.clone() {
-                s.name = t;
-            }
+        subscription.updated_ms = now_ms();
+        subscription.last_error = None;
+        if let Some(ui) = fetched.userinfo.as_deref().map(crate::formats::parse_userinfo) {
+            subscription.upload = ui.upload;
+            subscription.download = ui.download;
+            subscription.total = ui.total;
+            subscription.expire = ui.expire;
         }
-        self.save(st);
+        if let Some(title) = fetched.title {
+            subscription.name = title;
+        }
+        let ids: HashSet<&str> = res.nodes.iter().map(|n| n.id.as_str()).collect();
+        state.nodes.retain(|n| n.source.as_deref() != Some(url) || ids.contains(n.id.as_str()));
+        let (added, updated) = merge_nodes(&mut state, res.nodes, Some(url));
+        self.commit_node_changes(&mut g, state)?;
         Ok(ImportSummary { added, updated, errors: res.errors })
     }
 
@@ -1129,20 +1172,23 @@ impl Controller {
         total
     }
 
-    pub async fn remove_subscription(&self, url: &str) {
+    pub async fn remove_subscription(&self, url: &str) -> Result<(), String> {
         let mut g = self.inner.lock().await;
-        g.state.subscriptions.retain(|s| s.url != url);
-        g.state.nodes.retain(|n| n.source.as_deref() != Some(url));
-        fix_selection(&mut g.state);
-        self.save(&g.state);
+        let mut state = g.state.clone();
+        state.subscriptions.retain(|s| s.url != url);
+        state.nodes.retain(|n| n.source.as_deref() != Some(url));
+        fix_selection(&mut state);
+        self.commit_node_changes(&mut g, state)?;
+        g.subscription_requests.remove(url);
+        Ok(())
     }
 
-    pub async fn remove_node(&self, id: &str) {
+    pub async fn remove_node(&self, id: &str) -> Result<(), String> {
         let mut g = self.inner.lock().await;
-        g.state.nodes.retain(|n| n.id != id);
-        g.latency.remove(id);
-        fix_selection(&mut g.state);
-        self.save(&g.state);
+        let mut state = g.state.clone();
+        state.nodes.retain(|n| n.id != id);
+        fix_selection(&mut state);
+        self.commit_node_changes(&mut g, state)
     }
 
     /// Manual choice of the active node. Turns Smart Connect off.
@@ -1154,12 +1200,16 @@ impl Controller {
     async fn select_inner(&self, id: &str, manual: bool) -> Result<(), String> {
         let mut g = self.inner.lock().await;
         let name = g.state.nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()).ok_or("node not found")?;
-        if manual && g.state.settings.smart_connect {
-            g.state.settings.smart_connect = false;
+        let disable_smart = manual && g.state.settings.smart_connect;
+        let mut state = g.state.clone();
+        if disable_smart {
+            state.settings.smart_connect = false;
+        }
+        state.selected = Some(id.to_string());
+        self.commit_state(&mut g, state)?;
+        if disable_smart {
             self.logs.push("[smart] Smart Connect turned off: a node was chosen manually");
         }
-        g.state.selected = Some(id.to_string());
-        self.save(&g.state);
         if g.session.as_ref().is_some_and(|s| !s.upstreams.contains_key(id)) {
             // Added after connecting: its engine is not running yet — reconnect to start it.
             drop(g);
@@ -1205,15 +1255,16 @@ impl Controller {
             };
             let only_name = same(&old, &node);
             node.link = if only_name { old.link.clone() } else { String::new() };
+            let mut state = g.state.clone();
+            if let Some(n) = state.nodes.iter_mut().find(|n| n.id == node.id) {
+                *n = node.clone();
+            }
+            self.commit_state(&mut g, state)?;
             self.logs.push(format!(
                 "[nodes] '{}' edited{}",
                 node.name,
                 if old.name != node.name { format!(" (was '{}')", old.name) } else { String::new() }
             ));
-            if let Some(n) = g.state.nodes.iter_mut().find(|n| n.id == node.id) {
-                *n = node.clone();
-            }
-            self.save(&g.state);
             let inner = &mut *g;
             match inner.session.as_mut() {
                 Some(s) if s.upstreams.contains_key(&node.id) => {
@@ -1241,12 +1292,11 @@ impl Controller {
     pub async fn set_node_engine(&self, id: &str, choice: EngineChoice) -> Result<(), String> {
         let running = {
             let mut g = self.inner.lock().await;
-            let n = g.state.nodes.iter_mut().find(|n| n.id == id).ok_or("node not found")?;
-            let mut probe = n.clone();
-            probe.engine = choice;
-            probe.effective_engine()?;
+            let mut state = g.state.clone();
+            let n = state.nodes.iter_mut().find(|n| n.id == id).ok_or("node not found")?;
             n.engine = choice;
-            self.save(&g.state);
+            n.effective_engine()?;
+            self.commit_state(&mut g, state)?;
             g.session.is_some()
         };
         if running {
@@ -1298,9 +1348,10 @@ impl Controller {
 
     pub async fn set_rules(&self, rules: Vec<Rule>, final_target: String) -> Result<(), String> {
         let mut g = self.inner.lock().await;
-        g.state.rules = rules;
-        g.state.settings.final_target = final_target;
-        self.save(&g.state);
+        let mut state = g.state.clone();
+        state.rules = rules;
+        state.settings.final_target = final_target;
+        self.commit_state(&mut g, state)?;
         // A rule now sends traffic to a node added after connecting: without its engine the
         // rule would block that traffic — reconnect so that it runs.
         let not_running: Vec<String> = match g.session.as_ref() {
@@ -1332,12 +1383,14 @@ impl Controller {
     }
 
     /// Turn Smart Connect on or off (on: re-test right away).
-    pub async fn set_smart(&self, on: bool) {
+    pub async fn set_smart(&self, on: bool) -> Result<(), String> {
         let mut g = self.inner.lock().await;
-        g.state.settings.smart_connect = on;
-        self.save(&g.state);
+        let mut state = g.state.clone();
+        state.settings.smart_connect = on;
+        self.commit_state(&mut g, state)?;
         self.smart_kick.store(on, Relaxed);
         self.logs.push(if on { "[smart] Smart Connect on" } else { "[smart] Smart Connect off" });
+        Ok(())
     }
 
     // ------------------------------------------------------------ updates
@@ -1816,18 +1869,32 @@ impl Controller {
         let restart = {
             let mut g = self.inner.lock().await;
             let old = g.state.settings.clone();
+            let mut autostart_exe = None;
             if old.autostart != new.autostart {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 match sys::set_autostart(new.autostart, &exe, self.admin) {
-                    Ok(()) => self.logs.push(format!(
-                        "[hub] autostart {}",
-                        if !new.autostart { "off" } else if self.admin { "on (elevated task, TUN works at logon)" } else { "on" }
-                    )),
+                    Ok(()) => autostart_exe = Some(exe),
                     Err(e) => {
                         new.autostart = old.autostart;
                         autostart_err = Some(format!("Autostart: {e}"));
                     }
                 }
+            }
+            let mut state = g.state.clone();
+            state.settings = new.clone();
+            if let Err(error) = self.commit_state(&mut g, state) {
+                if let Some(exe) = autostart_exe {
+                    if let Err(rollback) = sys::set_autostart(old.autostart, &exe, self.admin) {
+                        return Err(format!("{error}\nCould not restore the previous autostart setting: {rollback}"));
+                    }
+                }
+                return Err(error);
+            }
+            if autostart_exe.is_some() {
+                self.logs.push(format!(
+                    "[hub] autostart {}",
+                    if !new.autostart { "off" } else if self.admin { "on (elevated task, TUN works at logon)" } else { "on" }
+                ));
             }
             self.close_to_tray.store(new.close_to_tray, Relaxed);
             self.stats.set_verbose(new.verbose_log);
@@ -1846,8 +1913,6 @@ impl Controller {
                     self.logs.push(format!("[settings] {}", changed.join(", ")));
                 }
             }
-            g.state.settings = new.clone();
-            self.save(&g.state);
             let inner = &mut *g;
             if let Some(s) = &inner.session {
                 s.hub.update(routing_for(&inner.state, s));
@@ -2022,8 +2087,10 @@ impl Controller {
             return Err(format!("[no-node] {name} :: {err}"));
         };
         let new_name = s.upstreams.get(&id).map(|u| u.name.clone()).unwrap_or_default();
-        st.selected = Some(id);
-        self.save(st);
+        let mut updated = st.clone();
+        updated.selected = Some(id);
+        self.save(&updated)?;
+        *st = updated;
         s.hub.update(routing_for(st, s));
         self.logs.push(format!("[smart] {name} is not responding — switched to {new_name} ({ms} ms)"));
         self.set_health("ok", Some(ms), None);
@@ -2210,9 +2277,9 @@ impl Controller {
                 Ok(true) => {
                     s.system_proxy = true;
                     g.state.proxy_dirty = true;
-                    self.save(&g.state);
-                    self.logs.push(format!("[hub] system proxy → 127.0.0.1:{}", settings.listen_port));
-                    Ok(())
+                    self.save(&g.state).map(|()| {
+                        self.logs.push(format!("[hub] system proxy → 127.0.0.1:{}", settings.listen_port));
+                    })
                 }
                 Ok(false) => {
                     self.logs.push(format!(
@@ -2572,7 +2639,7 @@ impl Controller {
         self.route_health.lock().unwrap().clear();
         if g.state.proxy_dirty {
             g.state.proxy_dirty = false;
-            self.save(&g.state);
+            let _ = self.save(&g.state);
         }
     }
 

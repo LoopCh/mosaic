@@ -2,6 +2,14 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.5 — routing, profile saving, and subscriptions
+
+- Apply node removals immediately to new connections. Rules that explicitly target a removed node block traffic.
+- Report profile write failures and keep the previous settings and rules active when a save fails.
+- Ignore outdated subscription downloads, including responses that arrive after a subscription is removed.
+- Try AAAA records when a direct DNS lookup for A records returns SERVFAIL.
+- Report partial and total subscription refresh failures on both Home and Nodes.
+
 ## 0.13.4 — subscription downloads
 
 - Adding and refreshing subscriptions uses Mosaic's default User-Agent when the profile field is blank.

@@ -33,12 +33,12 @@ pub async fn dispatch(ctl: &Arc<Controller>, cmd: &str, args: &Value) -> Result<
         "alerts" => json(ctl.alerts().await),
         "connect" => json(ctl.connect().await?),
         "disconnect" => json(ctl.disconnect().await),
-        "import_text" => json(ctl.import_text(&arg::<String>(args, &["text"])?).await),
+        "import_text" => json(ctl.import_text(&arg::<String>(args, &["text"])?).await?),
         "add_subscription" => json(ctl.add_subscription(&arg::<String>(args, &["url"])?).await?),
         "update_subscriptions" => json(ctl.update_all_subscriptions().await),
         "update_subscription" => json(ctl.update_subscription(&arg::<String>(args, &["url"])?).await?),
-        "remove_subscription" => json(ctl.remove_subscription(&arg::<String>(args, &["url"])?).await),
-        "remove_node" => json(ctl.remove_node(&arg::<String>(args, &["id"])?).await),
+        "remove_subscription" => json(ctl.remove_subscription(&arg::<String>(args, &["url"])?).await?),
+        "remove_node" => json(ctl.remove_node(&arg::<String>(args, &["id"])?).await?),
         "select_node" => json(ctl.select_node(&arg::<String>(args, &["id"])?).await?),
         "update_node" => json(ctl.update_node(arg::<crate::model::Node>(args, &["node"])?).await?),
         "set_node_engine" => {
@@ -54,7 +54,7 @@ pub async fn dispatch(ctl: &Arc<Controller>, cmd: &str, args: &Value) -> Result<
         }
         "set_settings" => json(ctl.set_settings(arg::<Settings>(args, &["settings"])?).await?),
         "release_kill_switch" => json(ctl.release_kill_switch().await?),
-        "set_smart" => json(ctl.set_smart(arg::<bool>(args, &["on"])?).await),
+        "set_smart" => json(ctl.set_smart(arg::<bool>(args, &["on"])?).await?),
         "test_latency" => {
             let ids: Option<Vec<String>> = arg(args, &["ids"]).ok().flatten();
             json(ctl.test_nodes(ids.as_deref()).await?)

@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.loopch.mosaic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1304
-        versionName = "0.13.4"
+        versionCode = 1305
+        versionName = "0.13.5"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

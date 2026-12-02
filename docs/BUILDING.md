@@ -61,8 +61,8 @@ directory containing the AppImage you downloaded from the official release, run 
 with the filename for your version.
 
 ```sh
-chmod +x Mosaic_0.13.2_amd64.AppImage
-./Mosaic_0.13.2_amd64.AppImage --appimage-extract usr/bin/mosaic-tun-helper &&
+chmod +x Mosaic_0.13.3_amd64.AppImage
+./Mosaic_0.13.3_amd64.AppImage --appimage-extract usr/bin/mosaic-tun-helper &&
   sudo install -D -o root -g root -m 0755 squashfs-root/usr/bin/mosaic-tun-helper /usr/local/libexec/mosaic/mosaic-tun-helper
 ```
 

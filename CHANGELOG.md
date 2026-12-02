@@ -2,6 +2,14 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.3 — Linux TUN Direct routes
+
+- **Direct routing on Linux** keeps the physical gateway available with the TUN kill switch enabled.
+  Fallback routes in a separate routing table block ordinary IPv4 and IPv6 traffic if the tunnel disappears.
+- **Direct DNS** retries over TCP against the configured server if UDP fails or returns a truncated response.
+- **Linux TUN** uses the updated helper bundled in the platform packages. AppImage users can extract and
+  install the matching helper using the [Linux TUN setup instructions](docs/BUILDING.md#tun-permissions).
+
 ## 0.13.2 — Linux settings and latency checks
 
 - **Linux settings** now finish loading and saving without the kill-switch panel raising a JavaScript error.

@@ -59,7 +59,7 @@ pub fn helper_binary() -> Result<PathBuf, String> {
     ["/usr/bin/mosaic-tun-helper", "/usr/local/libexec/mosaic/mosaic-tun-helper"]
         .iter()
         .filter_map(|path| crate::linux::system_binary(Path::new(path)).ok())
-        .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == b"2\n"))
+        .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == b"3\n"))
         .ok_or_else(|| {
             let setup = "https://github.com/LoopCh/mosaic/blob/main/docs/BUILDING.md#tun-permissions";
             if std::env::var_os("APPIMAGE").is_some() {
@@ -72,16 +72,25 @@ pub fn helper_binary() -> Result<PathBuf, String> {
 
 /// Allow new engine endpoints through a held native TUN before probing them.
 pub(crate) async fn prepare_bypass(server_ips: &[IpAddr]) -> Result<(), String> {
+    let ips = server_ips.iter().filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>().join(",");
+    prepare_held("bypass-v2", &[&ips]).await
+}
+
+/// Refresh the physical-interface exception before resolving engine endpoints.
+pub(crate) async fn refresh_held_guard() -> Result<(), String> {
+    prepare_held("guard-v3", &[]).await
+}
+
+async fn prepare_held(action: &str, extra: &[&str]) -> Result<(), String> {
     if !Path::new("/sys/class/net/Mosaic").exists() {
         return Err("The held TUN interface is gone. Unblock the internet before reconnecting".into());
     }
     let (phys, gw) = physical_default_route().ok_or("No physical IPv4 default route")?;
     let gw = gw.map(|gw| gw.to_string()).unwrap_or_else(|| "-".into());
-    let ips = server_ips.iter().filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mut command = tokio::process::Command::new(helper_binary()?);
     let out = tokio::time::timeout(std::time::Duration::from_secs(5),
-        command.args(["bypass-v2", &phys, &gw, &ips]).kill_on_drop(true).output())
-        .await.map_err(|_| "Timed out preparing the node routes")?
+        command.args([action, &phys, &gw]).args(extra).kill_on_drop(true).output())
+        .await.map_err(|_| "Timed out preparing the held TUN routes")?
         .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
@@ -203,26 +212,40 @@ pub fn route_check() -> RouteCheck {
     c
 }
 
-pub(crate) struct GuardRoutes { count: usize }
+#[derive(Default)]
+pub(crate) struct GuardRoutes { present: bool, complete: bool }
 
 impl GuardRoutes {
-    pub(crate) fn is_complete(&self) -> bool { self.count == 4 }
-    pub(crate) fn any(&self) -> bool { self.count > 0 }
+    pub(crate) fn is_complete(&self) -> bool { self.complete }
+    pub(crate) fn any(&self) -> bool { self.present }
 }
 
 pub(crate) fn guard_routes() -> GuardRoutes {
     let Some(ip) = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"].into_iter()
-        .find(|p| Path::new(p).is_file()) else { return GuardRoutes { count: 0 } };
-    let count = [("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")]
-        .into_iter()
-        .filter(|(family, prefix)| {
-            std::process::Command::new(ip).args([*family, "route", "show", "exact", *prefix, "proto", "242"])
-                .output().is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                    let fields: Vec<_> = line.split_whitespace().collect();
-                    fields.first() == Some(&"blackhole") && fields.windows(2).any(|f| f == ["metric", "42760"])
-                }))
-        }).count();
-    GuardRoutes { count }
+        .find(|p| Path::new(p).is_file()) else { return GuardRoutes::default() };
+    let read = |args: &[&str]| std::process::Command::new(ip).args(args).output().ok()
+        .filter(|out| out.status.success()).map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    let mut guard = GuardRoutes { complete: true, ..Default::default() };
+    for (family, prefixes) in [("-4", ["0.0.0.0/1", "128.0.0.0/1"]), ("-6", ["::/1", "8000::/1"])] {
+        let legacy = read(&[family, "route", "show", "table", "main", "proto", "242"]);
+        let dedicated = read(&[family, "route", "show", "table", "42760", "proto", "242"]);
+        let rules = read(&[family, "-N", "-details", "rule", "show"]);
+        let count = |routes: &str| prefixes.iter().filter(|prefix| routes.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.starts_with(&["blackhole", **prefix]) && fields.windows(2).any(|part| part == ["metric", "42760"])
+        })).count();
+        let main_rule = rules.lines().any(|line| line.split_whitespace().eq([
+            "32764:", "from", "all", "lookup", "254", "suppress_prefixlength", "0", "proto", "242",
+        ]));
+        let fallback_rule = rules.lines().any(|line| matches!(line.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["32765:", "not", "from", "all", "oif", _, "lookup", "42760", "proto", "242"]
+            | ["32765:", "not", "from", "all", "oif", _, "[detached]", "lookup", "42760", "proto", "242"]
+        ));
+        let (old, new) = (count(&legacy), count(&dedicated));
+        guard.present |= old + new > 0 || main_rule || fallback_rule;
+        guard.complete &= old == prefixes.len() || (new == prefixes.len() && main_rule && fallback_rule);
+    }
+    guard
 }
 
 /// `ip route`, `ip -6 route` and `ip rule` as text (for the log and the diagnostic report:
@@ -232,7 +255,9 @@ pub fn ip_snapshot() -> Vec<String> {
         return vec!["`ip` (iproute2) not found".into()];
     };
     let mut out = Vec::new();
-    for args in [&["-4", "route", "show"][..], &["-6", "route", "show"][..], &["rule", "show"][..], &["-br", "link", "show"][..]] {
+    for args in [&["-4", "route", "show"][..], &["-6", "route", "show"][..],
+        &["-4", "route", "show", "table", "42760"][..], &["-6", "route", "show", "table", "42760"][..],
+        &["-4", "rule", "show"][..], &["-6", "rule", "show"][..], &["-br", "link", "show"][..]] {
         out.push(format!("$ ip {}", args.join(" ")));
         match std::process::Command::new(ip).args(args).output() {
             Ok(o) => out.extend(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  {l}"))),

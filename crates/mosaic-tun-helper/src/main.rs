@@ -43,6 +43,10 @@ mod imp {
     const TUN_NAME: &str = "Mosaic";
     const GUARD_PROTO: &str = "242";
     const GUARD_METRIC: &str = "42760";
+    const GUARD_TABLE: &str = "42760";
+    const GUARD_MAIN_PRIORITY: &str = "32764";
+    const GUARD_PRIORITY: &str = "32765";
+    const RTN_BLACKHOLE: &str = "6"; // ip -N prints Linux route types as numbers.
     const BYPASS_PROTO: &str = "243";
     const BYPASS_METRIC: &str = "42759";
     const GUARD_ROUTES: &[(&str, &str)] = &[("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")];
@@ -148,33 +152,90 @@ mod imp {
 
     impl Ip {
         fn run(&self, args: &[&str]) -> Result<(), String> {
+            self.read(args).map(|_| ())
+        }
+
+        fn read(&self, args: &[&str]) -> Result<String, String> {
             let out = system_command(&self.0).args(args).output().map_err(|e| format!("ip: {e}"))?;
             if out.status.success() {
-                Ok(())
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             } else {
                 Err(format!("ip {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
             }
         }
     }
 
-    fn install_guard(ip: &Ip) -> Result<(), String> {
-        for &(family, dst) in GUARD_ROUTES {
-            ip.run(&[family, "route", "replace", "blackhole", dst, "proto", GUARD_PROTO, "metric", GUARD_METRIC])?;
-        }
-        Ok(())
+    fn guard_interfaces(ip: &Ip, family: &str) -> Result<Vec<String>, String> {
+        let output = ip.read(&[family, "-N", "-details", "rule", "show", "pref", GUARD_PRIORITY])?;
+        Ok(output.lines().filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            match fields.as_slice() {
+                [_, "not", "from", "all", "oif", name, "lookup", GUARD_TABLE, "proto", GUARD_PROTO]
+                | [_, "not", "from", "all", "oif", name, "[detached]", "lookup", GUARD_TABLE, "proto", GUARD_PROTO] => Some((*name).to_owned()),
+                _ => None,
+            }
+        }).collect())
     }
 
-    fn remove_guard(ip: &Ip) -> Result<(), String> {
+    fn guard_main_rule_exists(ip: &Ip, family: &str) -> Result<bool, String> {
+        let output = ip.read(&[family, "-N", "-details", "rule", "show", "pref", GUARD_MAIN_PRIORITY])?;
+        Ok(output.lines().any(|line| line.split_whitespace().skip(1).eq([
+            "from", "all", "lookup", "254", "suppress_prefixlength", "0", "proto", GUARD_PROTO,
+        ])))
+    }
+
+    fn install_guard(ip: &Ip, phys: &str) -> Result<(), String> {
+        // A blackhole in main shadows even a socket bound to another interface. Use
+        // main's specific routes first, then block fallback for unbound traffic.
         for &(family, dst) in GUARD_ROUTES {
-            if let Err(e) = ip.run(&[family, "route", "del", "blackhole", dst, "proto", GUARD_PROTO, "metric", GUARD_METRIC]) {
-                let output = system_command(&ip.0).args([family, "route", "show", "exact", dst, "proto", GUARD_PROTO]).output()
-                    .map_err(|e| e.to_string())?;
-                if !output.status.success() || !output.stdout.is_empty() {
+            ip.run(&[family, "route", "replace", "blackhole", dst, "table", GUARD_TABLE, "proto", GUARD_PROTO, "metric", GUARD_METRIC])?;
+        }
+        for family in ["-4", "-6"] {
+            if !guard_main_rule_exists(ip, family)? {
+                ip.run(&[family, "rule", "add", "pref", GUARD_MAIN_PRIORITY, "lookup", "main", "suppress_prefixlength", "0", "protocol", GUARD_PROTO])?;
+            }
+            let interfaces = guard_interfaces(ip, family)?;
+            if !interfaces.iter().any(|name| name == phys) {
+                ip.run(&[family, "rule", "add", "pref", GUARD_PRIORITY, "not", "oif", phys, "lookup", GUARD_TABLE, "protocol", GUARD_PROTO])?;
+            }
+            for old in interfaces.iter().filter(|name| *name != phys) {
+                delete_guard_rule(ip, family, old)?;
+            }
+        }
+        remove_guard_routes(ip, "main")
+    }
+
+    fn delete_guard_rule(ip: &Ip, family: &str, name: &str) -> Result<(), String> {
+        ip.run(&[family, "rule", "del", "pref", GUARD_PRIORITY, "not", "oif", name, "lookup", GUARD_TABLE, "protocol", GUARD_PROTO])
+    }
+
+    fn remove_guard_routes(ip: &Ip, table: &str) -> Result<(), String> {
+        for &(family, dst) in GUARD_ROUTES {
+            if let Err(e) = ip.run(&[family, "route", "del", "blackhole", dst, "table", table, "proto", GUARD_PROTO, "metric", GUARD_METRIC]) {
+                let output = ip.read(&[family, "-N", "route", "show", "table", "all", "exact", dst, "proto", GUARD_PROTO])?;
+                if output.lines().any(|line| {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    let route_table = fields.windows(2).find(|p| p[0] == "table").map_or("main", |p| p[1]);
+                    fields.starts_with(&[RTN_BLACKHOLE, dst]) && route_table == table && fields.windows(2).any(|p| p == ["metric", GUARD_METRIC])
+                }) {
                     return Err(e);
                 }
             }
         }
         Ok(())
+    }
+
+    fn remove_guard(ip: &Ip) -> Result<(), String> {
+        for family in ["-4", "-6"] {
+            for name in guard_interfaces(ip, family)? {
+                delete_guard_rule(ip, family, &name)?;
+            }
+            if guard_main_rule_exists(ip, family)? {
+                ip.run(&[family, "rule", "del", "pref", GUARD_MAIN_PRIORITY, "lookup", "main", "suppress_prefixlength", "0", "protocol", GUARD_PROTO])?;
+            }
+        }
+        remove_guard_routes(ip, GUARD_TABLE)?;
+        remove_guard_routes(ip, "main")
     }
 
     fn physical_route<'a>(phys: &'a str, gw: &'a str) -> Result<(&'a str, &'a str), String> {
@@ -314,12 +375,13 @@ mod imp {
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("--protocol") {
-            println!("2");
+            println!("3");
             return;
         }
         let result = match args.first().map(String::as_str) {
             Some("clean-v2") if args.len() == 1 => clean(),
             Some("bypass-v2") if args.len() == 4 => prepare_bypass(&args[1], &args[2], &args[3]),
+            Some("guard-v3") if args.len() == 3 => refresh_held_guard(&args[1], &args[2]),
             Some("run-v2") => helper(&args[1..]),
             _ => Err("mosaic-tun-helper is started by Mosaic".into()),
         };
@@ -333,6 +395,12 @@ mod imp {
         check_owner()?;
         let (phys, gw) = physical_route(phys, gw)?;
         set_bypass(&ip_command()?, phys, gw, &split_list(bypass)?)
+    }
+
+    fn refresh_held_guard(phys: &str, gw: &str) -> Result<(), String> {
+        check_owner()?;
+        let (phys, _) = physical_route(phys, gw)?;
+        install_guard(&ip_command()?, phys)
     }
 
     /// Lift the kill switch: remove the interface a crashed or held run left behind.
@@ -375,7 +443,7 @@ mod imp {
         let mut keep = exists && kill_switch;
         let res = (|| -> Result<(), String> {
             if kill_switch {
-                install_guard(&ip)?;
+                install_guard(&ip, phys)?;
             }
             let _ = ip.run(&["addr", "flush", "dev", TUN_NAME]);
             ip.run(&["addr", "add", "172.19.0.1/30", "dev", TUN_NAME])?;
@@ -417,7 +485,7 @@ mod imp {
                     let _ = system_command(&rc).args(["flush-caches"]).status();
                 }
             }
-            if !kill_switch && exists {
+            if !kill_switch {
                 remove_guard(&ip)?;
             }
             if kill_switch {

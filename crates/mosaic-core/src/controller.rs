@@ -2126,6 +2126,7 @@ impl Controller {
         // own lookups and connections must go around it from the start.
         #[cfg(target_os = "linux")]
         if tun && self.kill_armed.load(Relaxed) {
+            crate::linux_tun::refresh_held_guard().await?;
             if let Some((phys, _)) = crate::linux_tun::physical_default_route() {
                 crate::net::set_bypass_device(&phys);
                 crate::net::set_bypass_interface(crate::linux_tun::ifindex(&phys).unwrap_or(1));

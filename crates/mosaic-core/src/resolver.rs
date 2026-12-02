@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::dns;
 
@@ -44,7 +45,11 @@ impl DnsCache {
 /// One DNS exchange over TCP (RFC 1035 length-prefixed) through a local
 /// engine SOCKS inbound — i.e. through the tunnel.
 pub async fn exchange_via_socks(engine_port: u16, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-    let mut s = crate::hub::socks_connect(engine_port, &server.ip().to_string(), server.port()).await?;
+    let stream = crate::hub::socks_connect(engine_port, &server.ip().to_string(), server.port()).await?;
+    exchange_tcp(stream, query).await
+}
+
+async fn exchange_tcp(mut s: TcpStream, query: &[u8]) -> io::Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(query.len() + 2);
     msg.extend_from_slice(&(query.len() as u16).to_be_bytes());
     msg.extend_from_slice(query);
@@ -58,7 +63,7 @@ pub async fn exchange_via_socks(engine_port: u16, server: SocketAddr, query: &[u
 pub enum Upstream {
     /// Operating-system resolver.
     System,
-    /// Plain DNS over UDP to this server (sockets follow the TUN bypass).
+    /// Plain DNS to this server, UDP first with TCP fallback. Sockets follow the TUN bypass.
     Udp(SocketAddr),
 }
 
@@ -105,7 +110,7 @@ impl Resolver {
         let ips: Vec<IpAddr> = match self.upstream {
             Upstream::System => tokio::net::lookup_host((key.as_str(), 0)).await?.map(|a| a.ip()).collect(),
             Upstream::Udp(server) => {
-                let mut v = query(server, &key, dns::TYPE_A).await.unwrap_or_default();
+                let mut v = query(server, &key, dns::TYPE_A).await?;
                 if v.is_empty() {
                     v = query(server, &key, dns::TYPE_AAAA).await?;
                 }
@@ -125,25 +130,49 @@ impl Resolver {
 }
 
 async fn query(server: SocketAddr, name: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
-    let sock = crate::net::udp_socket(server.is_ipv6())?;
     let id = (crate::util::now_ms() as u16) ^ (crate::util::fnv64(name) as u16);
     let q = dns::build_query(id, name, qtype);
+    let response = match query_udp(server, id, &q).await {
+        Ok(response) if response[2] & 0x02 == 0 => response,
+        _ => {
+            // UDP can be filtered, or the resolver can mark its response as truncated.
+            // The TCP socket follows the same physical-interface bypass as UDP.
+            let exchange = async {
+                let stream = crate::net::tcp_connect(server).await?;
+                exchange_tcp(stream, &q).await
+            };
+            tokio::time::timeout(Duration::from_secs(2), exchange)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, format!("Direct DNS {server}: TCP fallback timed out"))
+                })?
+                .map_err(|e| io::Error::new(e.kind(), format!("Direct DNS {server}: TCP fallback failed: {e}")))?
+        }
+    };
+    if !is_reply(&response, id) || response[2] & 0x02 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Direct DNS {server}: invalid or truncated response")));
+    }
+    let (_, rcode, addrs) = dns::parse_response(&response)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("Direct DNS {server}: malformed response")))?;
+    if rcode != 0 && rcode != 3 {
+        return Err(io::Error::new(io::ErrorKind::Other, format!("Direct DNS {server}: rcode {rcode}")));
+    }
+    Ok(addrs.into_iter().map(|(ip, _)| ip).collect())
+}
+
+fn is_reply(buf: &[u8], id: u16) -> bool {
+    buf.len() >= 12 && buf[..2] == id.to_be_bytes() && buf[2] & 0x80 != 0
+}
+
+async fn query_udp(server: SocketAddr, id: u16, query: &[u8]) -> io::Result<Vec<u8>> {
+    let sock = crate::net::udp_socket(server.is_ipv6())?;
     let mut buf = vec![0u8; 1500];
     for _ in 0..2 {
-        sock.send_to(&q, server).await?;
+        sock.send_to(query, server).await?;
         let deadline = Instant::now() + Duration::from_millis(2500);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, from))) if from == server => {
-                    if let Some((rid, rcode, addrs)) = dns::parse_response(&buf[..n]) {
-                        if rid == id {
-                            if rcode != 0 && rcode != 3 {
-                                return Err(io::Error::new(io::ErrorKind::Other, format!("DNS rcode {rcode}")));
-                            }
-                            return Ok(addrs.into_iter().map(|(ip, _)| ip).collect());
-                        }
-                    }
-                }
+                Ok(Ok((n, from))) if from == server && is_reply(&buf[..n], id) => return Ok(buf[..n].to_vec()),
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => return Err(e),
                 Err(_) => break,
@@ -151,4 +180,42 @@ async fn query(server: SocketAddr, name: &str, qtype: u16) -> io::Result<Vec<IpA
         }
     }
     Err(io::Error::new(io::ErrorKind::TimedOut, format!("DNS {server}: timeout")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::{TcpListener, UdpSocket};
+
+    #[tokio::test]
+    async fn truncated_direct_dns_uses_tcp_on_the_same_server() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(server).await.unwrap();
+        let expected = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let fixture = async {
+            let mut datagram = [0; 512];
+            let (udp_len, client) = udp.recv_from(&mut datagram).await.unwrap();
+            let (_, question, end) = dns::parse_query(&datagram[..udp_len]).unwrap();
+            let mut truncated = dns::build_response(&datagram[..udp_len], end, question.qtype, &[], 0, 0);
+            truncated[2] |= 0x02;
+            udp.send_to(&truncated, client).await.unwrap();
+
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; len];
+            stream.read_exact(&mut query).await.unwrap();
+            assert_eq!(query, datagram[..udp_len]);
+            let answer = dns::build_response(&query, end, question.qtype, &[expected], 60, 0);
+            stream.write_u16(answer.len() as u16).await.unwrap();
+            stream.write_all(&answer).await.unwrap();
+        };
+
+        let resolver = Resolver::udp(server);
+        let (_, actual) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(fixture, resolver.resolve("direct.example"))
+        }).await.unwrap();
+        assert_eq!(actual.unwrap(), vec![expected]);
+    }
 }

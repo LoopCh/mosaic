@@ -42,8 +42,8 @@
 
 | Платформа | Файл | Примечание |
 |---|---|---|
-| **Windows** 10 / 11 x64 | `Mosaic_<версия>_x64-setup.exe` | Установщик, права администратора для установки не нужны. Рядом — портативный `.zip`. |
-| **Linux** x64 | `.deb` · `.rpm` · `.AppImage` | Для TUN система один раз спросит пароль; сам Mosaic не работает от root. |
+| **Windows** 10 / 11 x64 | `Mosaic_<версия>_x64-setup.exe` | Установка в `Program Files\Mosaic` требует прав администратора. Портативный `.zip` поддерживает режим прокси. |
+| **Linux** x64 | `.deb` · `.rpm` · `.pkg.tar.zst` (Arch) · `.AppImage` | Пакеты включают помощник TUN. Для AppImage нужна его [отдельная установка](docs/BUILDING.md#tun-permissions). |
 | **Android** 8.0+ | `Mosaic_<версия>_android-arm64.apk` | Режим VPN, выбор приложений, импорт по QR, плитка в быстрых настройках. |
 
 **→ [Последний релиз](https://github.com/LoopCh/mosaic/releases/latest)** · контрольные суммы SHA-256 — в `SHA256SUMS`.

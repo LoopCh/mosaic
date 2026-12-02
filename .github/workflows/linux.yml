@@ -68,6 +68,9 @@ jobs:
         working-directory: app/src-tauri
         run: npx --yes @tauri-apps/cli@2 build --bundles deb,rpm
 
+      - name: Build Arch Linux package
+        run: bash scripts/build-arch-package.sh target/release/bundle/deb/*.deb out
+
       # The bundler downloads its AppImage tools from GitHub on every run and gives up on the
       # first error (504s happen). Fetch them with retries and keep them cached; the bundler
       # uses files already present in ~/.cache/tauri.
@@ -87,7 +90,7 @@ jobs:
           ls -la "$d"
 
       # Separate step: if AppImage packaging fails, the deb/rpm are still published.
-      - name: Build AppImage
+      - name: Build and verify AppImage
         id: appimage
         continue-on-error: true
         working-directory: app/src-tauri
@@ -95,14 +98,30 @@ jobs:
           # linuxdeploy's bundled strip cannot handle newer binaries; FUSE is not needed in CI.
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npx --yes @tauri-apps/cli@2 build --bundles appimage --verbose
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles appimage --verbose
+          expected_protocol=$(../../target/release/mosaic-tun-helper --protocol)
+          for image in ../../target/release/bundle/appimage/*.AppImage; do
+            image=$(realpath "$image")
+            check_dir=$(mktemp -d)
+            (
+              cd "$check_dir"
+              "$image" --appimage-extract usr/bin/mosaic-tun-helper
+              bundled_protocol=$(squashfs-root/usr/bin/mosaic-tun-helper --protocol)
+              test "$bundled_protocol" = "$expected_protocol"
+            )
+          done
 
       - name: Collect
         run: |
           mkdir -p out
           cp target/release/bundle/deb/*.deb out/
           cp target/release/bundle/rpm/*.rpm out/
-          cp target/release/bundle/appimage/*.AppImage out/ 2>/dev/null || echo "::warning::AppImage was not built (see the 'Build AppImage' step)"
+          if [[ "${{ steps.appimage.outcome }}" == success ]]; then
+            cp target/release/bundle/appimage/*.AppImage out/
+          else
+            echo "::warning::AppImage did not pass packaging checks (see the 'Build and verify AppImage' step)"
+          fi
           ls -la out
 
       - uses: actions/upload-artifact@v4

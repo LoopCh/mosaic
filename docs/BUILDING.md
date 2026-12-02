@@ -47,10 +47,30 @@ cargo run --release -p mosaic
 ```
 
 Packages (`.deb`, `.rpm`, AppImage): `cd app/src-tauri && npx @tauri-apps/cli@2 build`.
+
+For Arch Linux x86_64, download the `mosaic-vpn-bin-<version>-1-x86_64.pkg.tar.zst`
+release asset and install it with `sudo pacman -U ./mosaic-vpn-bin-<version>-1-x86_64.pkg.tar.zst`.
+It includes the TUN helper. To build the Arch package from a Mosaic `.deb`, run
+`bash scripts/build-arch-package.sh path/to/Mosaic_<version>_amd64.deb dist` with Docker available.
+
 ### TUN permissions
 
-The Linux package installs `mosaic-tun-helper` in a system directory. For a source build or AppImage,
-install the matching helper from a trusted build before using Mosaic TUN.
+The `.deb`, `.rpm` and Arch packages install `mosaic-tun-helper` in a system directory. The AppImage bundles
+the matching helper, and TUN requires you to install it in a system directory once. From a clean
+directory containing the AppImage you downloaded from the official release, run the following commands
+with the filename for your version.
+
+```sh
+chmod +x Mosaic_0.13.1_amd64.AppImage
+./Mosaic_0.13.1_amd64.AppImage --appimage-extract usr/bin/mosaic-tun-helper &&
+  sudo install -D -o root -g root -m 0755 squashfs-root/usr/bin/mosaic-tun-helper /usr/local/libexec/mosaic/mosaic-tun-helper
+```
+
+On Arch Linux, install `iproute2` and `libcap` if needed. If your desktop has no polkit authentication
+agent, set the capability on the installed helper directly with
+`sudo setcap cap_net_admin+ep /usr/local/libexec/mosaic/mosaic-tun-helper`.
+
+For a source build, build and install the helper from the same checkout.
 
 ```sh
 cargo build --release -p mosaic-tun-helper
@@ -70,9 +90,13 @@ Upgrades from older Linux releases may leave the Mosaic-generated policy at
 `sing-box-tun` in the old profile's `bin` directory. Check that they belong to the old installation
 before removing the rule and the old capabilities.
 
-On Windows, install the NSIS package in `Program Files\Mosaic` to use TUN and elevated autostart.
-An administrator session loads bundled engines and Wintun from that installation only. Download
-and start app updates from an ordinary Mosaic session.
+## Windows installer
+
+The NSIS installer uses `Program Files\Mosaic` for TUN and elevated autostart. If an earlier
+installer used a different directory, uninstall that copy first and leave the app data checkbox
+unchecked to keep your settings. An administrator session loads bundled engines and Wintun from
+the system installation. Download and start app updates from an ordinary Mosaic session.
+The portable ZIP can run from a directory of your choice in proxy mode.
 
 ## Android
 

@@ -17,6 +17,7 @@ depends=(
   'libayatana-appindicator'   # tray icon
   'libcap'                    # setcap for TUN without root
   'polkit'                    # one-time password prompt for that
+  'iproute2'                  # interface and route configuration
   'hicolor-icon-theme'
 )
 optdepends=(
@@ -32,6 +33,11 @@ noextract=("Mosaic_${pkgver}_amd64.deb")
 package() {
   bsdtar -xf "Mosaic_${pkgver}_amd64.deb"
   bsdtar -xpf data.tar.* -C "$pkgdir"
+
+  test -x "$pkgdir/usr/bin/mosaic" || return 1
+  local protocol
+  protocol=$("$pkgdir/usr/bin/mosaic-tun-helper" --protocol) || return 1
+  test "$protocol" = 2 || return 1
 
   # Everything a .deb ships is root-owned already; make sure directories are 755.
   find "$pkgdir" -type d -exec chmod 755 {} +

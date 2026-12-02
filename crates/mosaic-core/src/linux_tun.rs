@@ -60,7 +60,14 @@ pub fn helper_binary() -> Result<PathBuf, String> {
         .iter()
         .filter_map(|path| crate::linux::system_binary(Path::new(path)).ok())
         .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == b"2\n"))
-        .ok_or_else(|| "Install a matching system mosaic-tun-helper from the Mosaic package or follow docs/BUILDING.md".into())
+        .ok_or_else(|| {
+            let setup = "https://github.com/LoopCh/mosaic/blob/main/docs/BUILDING.md#tun-permissions";
+            if std::env::var_os("APPIMAGE").is_some() {
+                format!("Install the bundled mosaic-tun-helper from your AppImage before using TUN. Instructions: {setup}")
+            } else {
+                format!("Install a matching system mosaic-tun-helper from the Mosaic package. Instructions: {setup}")
+            }
+        })
 }
 
 /// Allow new engine endpoints through a held native TUN before probing them.

@@ -2,6 +2,14 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.1 — Arch Linux package and Windows installer
+
+- **Arch Linux x86_64** can install Mosaic and its TUN helper together from a `.pkg.tar.zst` release asset.
+- **AppImage** includes the matching TUN helper. The connection error links to the extraction and installation
+  instructions, and the Linux build verifies the helper before publishing the image.
+- **Windows** installs Mosaic in `Program Files\Mosaic` for TUN. The installer skips directory selection and
+  ignores `/D=`. Remove an older installation in a different directory before installing this version.
+
 ## 0.13.0 — rule validation and a lighter interface
 
 - **Draft rule validation** marks invalid IP addresses, subnets and port ranges inline before applying.

@@ -45,8 +45,8 @@ and a status you can trust — on Windows, Linux and Android.
 
 | Platform | Package | Notes |
 |---|---|---|
-| **Windows** 10 / 11 x64 | `Mosaic_<version>_x64-setup.exe` | Installer, no admin needed to install. A portable `.zip` is next to it. |
-| **Linux** x64 | `.deb` · `.rpm` · `.AppImage` | TUN asks for your password once; Mosaic itself never runs as root. |
+| **Windows** 10 / 11 x64 | `Mosaic_<version>_x64-setup.exe` | Installs in `Program Files\Mosaic` with administrator rights. The portable `.zip` supports proxy mode. |
+| **Linux** x64 | `.deb` · `.rpm` · `.pkg.tar.zst` (Arch) · `.AppImage` | The system packages install the TUN helper. For AppImage, follow the [TUN setup instructions](docs/BUILDING.md#tun-permissions). |
 | **Android** 8.0+ | `Mosaic_<version>_android-arm64.apk` | VPN mode, per-app routing, QR import, Quick Settings tile. |
 
 **→ [Latest release](https://github.com/LoopCh/mosaic/releases/latest)** · every file has a SHA-256 in `SHA256SUMS`.

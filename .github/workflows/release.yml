@@ -40,7 +40,11 @@ jobs:
 
       - name: Build installer (Tauri + NSIS)
         working-directory: app/src-tauri
-        run: npx --yes @tauri-apps/cli@2 build
+        run: npx --yes @tauri-apps/cli@2.13.0 build
+
+      - name: Verify installer destination
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 (Get-ChildItem target/release/bundle/nsis/*-setup.exe).FullName
 
       - name: Collect release files
         shell: pwsh

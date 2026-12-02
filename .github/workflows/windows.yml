@@ -36,6 +36,9 @@ jobs:
         with:
           shared-key: windows
           cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       # --release: the tests reuse the dependencies compiled for the app build below.
       - name: Unit tests (core)
@@ -48,8 +51,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/get-engines.ps1
 
-      - name: Build app
-        run: cargo build --release -p mosaic
+      - name: Build installer (Tauri + NSIS)
+        working-directory: app/src-tauri
+        run: npx --yes @tauri-apps/cli@2.13.0 build
+
+      - name: Verify installer destination
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 (Get-ChildItem target/release/bundle/nsis/*-setup.exe).FullName
 
       - name: Package portable build
         shell: pwsh

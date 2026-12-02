@@ -2,6 +2,12 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.2 — Linux settings and latency checks
+
+- **Linux settings** now finish loading and saving without the kill-switch panel raising a JavaScript error.
+- **Latency and route health checks** restore the default test URL when loading an affected profile. A blank
+  field uses the default, valid custom HTTP/HTTPS URLs are kept, and unsupported schemes are rejected on save.
+
 ## 0.13.1 — Arch Linux package and Windows installer
 
 - **Arch Linux x86_64** can install Mosaic and its TUN helper together from a `.pkg.tar.zst` release asset.

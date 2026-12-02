@@ -471,6 +471,8 @@ pub struct Settings {
     pub verbose_log: bool,
 }
 
+pub(crate) const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -478,7 +480,7 @@ impl Default for Settings {
             listen_port: 7890,
             final_target: "proxy".into(),
             block_quic: true,
-            test_url: "http://www.gstatic.com/generate_204".into(),
+            test_url: DEFAULT_TEST_URL.into(),
             user_agent: "Mosaic/0.1 (v2rayN-compatible)".into(),
             direct_dns: "8.8.8.8".into(),
             domain_strategy: DomainStrategy::AsIs,

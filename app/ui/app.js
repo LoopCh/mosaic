@@ -2166,7 +2166,7 @@ function renderKsNote() {
   else if (ks === 'blocking') note = t('ks.noteBlocking');
   else if ((s.mode || 'system_proxy') !== 'tun') note = t('ks.noteTunOnly');
   el.textContent = note;
-  el.classList.toggle('warn', ks === 'blocking' || (snap.platform === 'linux' && stack !== 'native' && $('#set-ks').checked));
+  el.classList.toggle('warn', ks === 'blocking');
 }
 async function renderAndroidLockdown() {
   try {

@@ -408,6 +408,17 @@ fn probe_url_ok(u: &str) -> bool {
     u.starts_with("http://") || u.starts_with("https://")
 }
 
+fn normalize_test_url(url: &str) -> Result<&str, &'static str> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(DEFAULT_TEST_URL);
+    }
+    if !probe_url_ok(url) {
+        return Err("The latency test URL must start with http:// or https://. Leave it empty to use the default.");
+    }
+    Ok(url)
+}
+
 fn on_off(b: bool) -> &'static str {
     if b {
         "on"
@@ -579,6 +590,11 @@ impl Controller {
         let kill_armed = crate::linux_tun::guard_routes().any()
             || (dir.join(KILL_FLAG).exists() && std::path::Path::new("/sys/class/net/Mosaic").exists());
         let mut state = store::load_state(&dir);
+        let test_url = normalize_test_url(&state.settings.test_url).unwrap_or(DEFAULT_TEST_URL);
+        let repaired_test_url = test_url != state.settings.test_url;
+        if repaired_test_url {
+            state.settings.test_url = test_url.to_owned();
+        }
         let disabled_legacy_lan = state.settings.allow_lan && !hub::valid_lan_password(&state.settings.lan_password);
         if disabled_legacy_lan {
             state.settings.allow_lan = false;
@@ -606,13 +622,18 @@ impl Controller {
         if disabled_legacy_lan {
             logs.warn("[hub] LAN access disabled: configure a proxy password to enable it again");
         }
-        if state.proxy_dirty {
+        let reset_proxy = state.proxy_dirty;
+        if reset_proxy {
             match sys::unset_system_proxy() {
                 Ok(()) => logs.push("[hub] system proxy reset after an unclean shutdown"),
                 Err(e) => logs.push(format!("[hub] could not reset the system proxy: {e}")),
             }
             state.proxy_dirty = false;
-            let _ = store::save_state(&dir, &state);
+        }
+        if repaired_test_url || reset_proxy {
+            if let Err(e) = store::save_state(&dir, &state) {
+                logs.error(format!("[settings] could not save repaired settings: {e}"));
+            }
         }
         logs.push(format!("[hub] data: {}", dir.display()));
         if let Some((old, new)) = fd_limit {
@@ -1779,6 +1800,7 @@ impl Controller {
     }
 
     pub async fn set_settings(&self, mut new: Settings) -> Result<(), String> {
+        new.test_url = normalize_test_url(&new.test_url)?.to_owned();
         if new.allow_lan && !hub::valid_lan_password(&new.lan_password) {
             return Err("LAN proxy access requires a password of 12–255 printable ASCII characters".into());
         }
@@ -2646,5 +2668,20 @@ impl Controller {
             g.latency.insert(id, l);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_test_url_uses_default_for_blank_input_and_keeps_custom_urls() {
+        assert_eq!(normalize_test_url(""), Ok(DEFAULT_TEST_URL));
+        assert_eq!(normalize_test_url(" \t"), Ok(DEFAULT_TEST_URL));
+        for url in ["http://example.test/204", "https://example.test:8443/path"] {
+            assert_eq!(normalize_test_url(&format!(" {url} ")), Ok(url));
+        }
+        assert!(normalize_test_url("socks5://example.test:1080").is_err());
     }
 }

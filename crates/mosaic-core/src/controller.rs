@@ -564,11 +564,16 @@ struct Fetched {
 
 async fn fetch(url: String, ua: String) -> Result<Fetched, String> {
     tokio::task::spawn_blocking(move || {
+        let ua = if ua.trim().is_empty() { DEFAULT_SUBSCRIPTION_USER_AGENT } else { &ua };
         let resp = ureq::get(&url)
-            .set("User-Agent", &ua)
+            .set("User-Agent", ua)
             .timeout(Duration::from_secs(20))
             .call()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                // Subscription URLs can contain access tokens. Keep them out of HTTP errors.
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                other => other.to_string(),
+            })?;
         let userinfo = resp.header("subscription-userinfo").map(String::from);
         let title = crate::formats::subscription_title(resp.header("profile-title"), resp.header("content-disposition"));
         // into_string() stops at 10 MB, enough for any subscription.
@@ -2675,6 +2680,49 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subscription_fetch_sends_default_agent_when_saved_value_is_blank() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/subscription?token=test-token", listener.local_addr().unwrap());
+        let server = async {
+            for expected in [DEFAULT_SUBSCRIPTION_USER_AGENT, "CustomAgent/1.0", "BrokenAgent/1.0"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    headers.push(line);
+                }
+                assert!(headers.iter().any(|header| {
+                    header.split_once(':').is_some_and(|(key, value)| {
+                        key.eq_ignore_ascii_case("User-Agent") && value.trim() == expected
+                    })
+                }));
+                let response = if expected == "BrokenAgent/1.0" {
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+                };
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let requests = async {
+            for user_agent in [" \t", "CustomAgent/1.0"] {
+                assert_eq!(fetch(url.clone(), user_agent.into()).await.unwrap().body, "body");
+            }
+            let failure = fetch(url, "BrokenAgent/1.0".into()).await;
+            assert_eq!(failure.err().as_deref(), Some("HTTP 502"));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, requests);
+        }).await.unwrap();
+    }
 
     #[test]
     fn latency_test_url_uses_default_for_blank_input_and_keeps_custom_urls() {

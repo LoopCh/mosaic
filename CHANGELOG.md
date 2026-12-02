@@ -2,6 +2,11 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.4 — subscription downloads
+
+- Adding and refreshing subscriptions uses Mosaic's default User-Agent when the profile field is blank.
+- Subscription HTTP status errors display the status code without exposing the subscription URL or its token.
+
 ## 0.13.3 — Linux TUN Direct routes
 
 - **Direct routing on Linux** keeps the physical gateway available with the TUN kill switch enabled.

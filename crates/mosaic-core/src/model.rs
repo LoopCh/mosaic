@@ -472,6 +472,7 @@ pub struct Settings {
 }
 
 pub(crate) const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+pub(crate) const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = "Mosaic/0.1 (v2rayN-compatible)";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -481,7 +482,7 @@ impl Default for Settings {
             final_target: "proxy".into(),
             block_quic: true,
             test_url: DEFAULT_TEST_URL.into(),
-            user_agent: "Mosaic/0.1 (v2rayN-compatible)".into(),
+            user_agent: DEFAULT_SUBSCRIPTION_USER_AGENT.into(),
             direct_dns: "8.8.8.8".into(),
             domain_strategy: DomainStrategy::AsIs,
             ui_language: "auto".into(),

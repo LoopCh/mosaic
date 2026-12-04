@@ -10,6 +10,9 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -31,8 +34,13 @@ class MosaicVpnService : VpnService() {
         private const val ACTION_STOP = "stop"
         private const val EXTRA_VPN = "vpn"
         private const val EXTRA_PORT = "port"
+        private const val EXTRA_RESTART = "restart"
+        private const val EXTRA_REQUEST = "request"
 
-        @Volatile private var pending: CompletableDeferred<String>? = null
+        private val requestIds = AtomicLong()
+        private val requests = ConcurrentHashMap<Long, CompletableDeferred<String>>()
+        // A destroyed service can still have native cleanup queued when a new one starts.
+        private val commands = Executors.newSingleThreadExecutor()
 
         /** True while connected through this service (for the tile and boot). */
         @Volatile var running = false
@@ -49,50 +57,66 @@ class MosaicVpnService : VpnService() {
         private const val WATCH_MS = 10_000L
 
         /** Start and wait for the result: `{"ok":null}` or `{"err":"…"}`. */
-        suspend fun start(ctx: Context, vpn: Boolean, port: Int): String {
-            val d = CompletableDeferred<String>()
-            pending = d
-            val i = Intent(ctx, MosaicVpnService::class.java).setAction(ACTION_START).putExtra(EXTRA_VPN, vpn).putExtra(EXTRA_PORT, port)
-            ctx.startForegroundService(i)
-            return d.await()
+        suspend fun start(ctx: Context, vpn: Boolean, port: Int, restart: Boolean): String {
+            val i = Intent(ctx, MosaicVpnService::class.java).setAction(ACTION_START)
+                .putExtra(EXTRA_VPN, vpn).putExtra(EXTRA_PORT, port).putExtra(EXTRA_RESTART, restart)
+            return request(i) { ctx.startForegroundService(it) }
         }
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, MosaicVpnService::class.java).setAction(ACTION_STOP))
         }
+
+        suspend fun stopAndWait(ctx: Context): String = request(
+            Intent(ctx, MosaicVpnService::class.java).setAction(ACTION_STOP)
+        ) { ctx.startService(it) }
+
+        private suspend fun request(intent: Intent, send: (Intent) -> Unit): String {
+            val id = requestIds.incrementAndGet()
+            val result = CompletableDeferred<String>()
+            requests[id] = result
+            try {
+                send(intent.putExtra(EXTRA_REQUEST, id))
+                return result.await()
+            } finally {
+                requests.remove(id)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val result = intent?.let { requests.remove(it.getLongExtra(EXTRA_REQUEST, 0)) }
         when (intent?.action) {
             ACTION_STOP -> {
-                thread { shutdown() }
-                return START_NOT_STICKY
+                commands.execute {
+                    setRunning(false)
+                    val reply = Native.invoke("disconnect", "{}")
+                    stopSelfResult(startId)
+                    result?.complete(reply)
+                }
             }
             ACTION_START -> {
                 val vpn = intent!!.getBooleanExtra(EXTRA_VPN, true)
+                val restart = intent.getBooleanExtra(EXTRA_RESTART, false)
                 goForeground(vpn, intent.getIntExtra(EXTRA_PORT, 7890))
-                thread {
+                commands.execute {
+                    // Native.startVpn already replaces the core session. Proxy mode connects
+                    // without a TUN descriptor and needs to close the old session explicitly.
+                    if (restart && !vpn) Native.invoke("disconnect", "{}")
                     val reply = if (vpn) startVpn() else Native.invoke("connect", "{}")
                     val failed = reply.contains("\"err\"")
                     setRunning(!failed)
-                    pending?.complete(reply)
-                    pending = null
-                    if (failed) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                    if (failed) stopSelfResult(startId)
+                    result?.complete(reply)
                 }
             }
             else -> {
                 // Restarted by the system ("always-on VPN" or after being killed): reconnect as VPN.
                 goForeground(true, 0)
-                thread {
+                commands.execute {
                     val failed = startVpn().contains("\"err\"")
                     setRunning(!failed)
-                    if (failed) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                    if (failed) stopSelfResult(startId)
                 }
             }
         }
@@ -109,47 +133,17 @@ class MosaicVpnService : VpnService() {
             .addAddress("fdfe:dcba:9876::1", 126)
             .addRoute("::", 0)
             .addDnsServer("172.19.0.2")
-        applyApps(builder)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
         val pfd = try {
+            if (!VpnAppRules(Connector.readSettings(), packageName).apply(builder)) {
+                return Native.err(getString(R.string.vpn_select_installed_app))
+            }
             builder.establish()
         } catch (e: Exception) {
             return Native.err("VPN: ${e.message}")
         } ?: return Native.err(getString(R.string.no_permission))
         val error = Native.startVpn(pfd.detachFd())
         return if (error.isEmpty()) Native.ok() else Native.err(error)
-    }
-
-    /**
-     * Which apps use the VPN (Settings → Apps). Mosaic itself must never be inside:
-     * its engines and direct connections would loop back into the tunnel.
-     */
-    private fun applyApps(b: Builder) {
-        val s = Connector.settings()
-        val mode = s.optString("apps_mode", "all")
-        val list = s.optJSONArray("apps")
-        val apps = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }.filter { it != packageName }
-        if (mode == "only" && apps.isNotEmpty()) {
-            var added = 0
-            for (a in apps) {
-                try {
-                    b.addAllowedApplication(a)
-                    added++
-                } catch (_: Exception) {
-                    // uninstalled since it was chosen
-                }
-            }
-            if (added > 0) return
-        }
-        b.addDisallowedApplication(packageName)
-        if (mode == "bypass") {
-            for (a in apps) {
-                try {
-                    b.addDisallowedApplication(a)
-                } catch (_: Exception) {
-                }
-            }
-        }
     }
 
     private fun setRunning(on: Boolean) {
@@ -212,12 +206,12 @@ class MosaicVpnService : VpnService() {
 
     override fun onRevoke() {
         // Another VPN app took over, or the user turned Mosaic off in system settings.
-        thread { shutdown() }
+        commands.execute { shutdown() }
     }
 
     override fun onDestroy() {
         setRunning(false)
-        thread { Native.invoke("disconnect", "{}") }
+        commands.execute { Native.invoke("disconnect", "{}") }
         super.onDestroy()
     }
 

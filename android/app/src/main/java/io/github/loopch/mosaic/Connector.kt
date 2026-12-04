@@ -13,10 +13,13 @@ object Connector {
 
     /** settings from a fresh snapshot (empty object if the core is not ready). */
     fun settings(): JSONObject = try {
-        JSONObject(Native.invoke("snapshot", "{}")).getJSONObject("ok").getJSONObject("settings")
+        readSettings()
     } catch (e: Exception) {
         JSONObject()
     }
+
+    fun readSettings(): JSONObject =
+        JSONObject(Native.invoke("snapshot", "{}")).getJSONObject("ok").getJSONObject("settings")
 
     fun connected(): Boolean = try {
         JSONObject(Native.invoke("snapshot", "{}")).getJSONObject("ok").getJSONObject("status").getBoolean("connected")
@@ -29,10 +32,10 @@ object Connector {
         settings.optString("mode", "tun") != "proxy" && VpnService.prepare(ctx) != null
 
     /** Start the foreground service and wait for the result (`{"ok":…}` / `{"err":…}`). Permission must be granted. */
-    suspend fun start(ctx: Context): String {
-        val s = withContext(Dispatchers.IO) { settings() }
+    suspend fun start(ctx: Context, restart: Boolean = false): String {
+        val s = withContext(Dispatchers.IO) { readSettings() }
         val vpn = s.optString("mode", "tun") != "proxy"
-        return MosaicVpnService.start(ctx.applicationContext, vpn, s.optInt("listen_port", 7890))
+        return MosaicVpnService.start(ctx.applicationContext, vpn, s.optInt("listen_port", 7890), restart)
     }
 
     fun stop(ctx: Context) = MosaicVpnService.stop(ctx.applicationContext)

@@ -17,14 +17,20 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -48,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var web: WebView
     private var vpnPermission: CompletableDeferred<Boolean>? = null
     private var qrResult: CompletableDeferred<String?>? = null
+    private val settingsSave = Mutex()
 
     private val scanQr = registerForActivityResult(ScanContract()) { r -> qrResult?.complete(r.contents) }
 
@@ -82,7 +89,17 @@ class MainActivity : ComponentActivity() {
             addJavascriptInterface(Bridge(), "MosaicBridge")
             loadUrl("https://appassets.androidplatform.net/assets/ui/index.html")
         }
-        setContentView(web)
+        val content = FrameLayout(this).apply { addView(web) }
+        if (Build.VERSION.SDK_INT >= 35) {
+            // Keep the picker controls inside the visible WebView on older WebView versions too.
+            ViewCompat.setOnApplyWindowInsetsListener(content) { view, windowInsets ->
+                val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+                val insets = windowInsets.getInsets(types)
+                view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+                WindowInsetsCompat.Builder(windowInsets).setInsets(types, Insets.NONE).build()
+            }
+        }
+        setContentView(content)
 
         maybeAutoConnect(intent)
 
@@ -122,7 +139,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Connect through the foreground service (asking for the VPN permission when needed). */
-    private suspend fun connect(): String {
+    private suspend fun connect(restart: Boolean = false): String {
         val settings = withContext(Dispatchers.IO) { Connector.settings() }
         if (settings.optString("mode", "tun") != "proxy") {
             val intent = VpnService.prepare(this)
@@ -133,37 +150,31 @@ class MainActivity : ComponentActivity() {
                 if (!d.await()) return Native.err(getString(R.string.no_permission))
             }
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
+        if (!restart && Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             withContext(Dispatchers.Main) { askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) }
         }
-        return Connector.start(this)
-    }
-
-    private suspend fun disconnect(): String {
-        Connector.stop(this)
-        return withContext(Dispatchers.IO) { Native.invoke("disconnect", "{}") }
+        return Connector.start(this, restart)
     }
 
     private suspend fun handle(cmd: String, args: String): String = when (cmd) {
         "connect" -> connect()
-        "disconnect" -> disconnect()
+        "disconnect" -> MosaicVpnService.stopAndWait(applicationContext)
         "open_url" -> {
             val url = try { JSONObject(args).getString("url") } catch (e: Exception) { "" }
             if (url.startsWith("https://")) withContext(Dispatchers.Main) { openUrl(url) }
             Native.ok()
         }
-        // The VPN interface belongs to the service: when a change needs a reconnect,
-        // reconnect through it rather than inside the core.
-        "set_settings" -> {
+        // Keep the service alive while replacing its connection. Posting ACTION_STOP
+        // here races the new start and can tear down the newly configured VPN.
+        "set_settings" -> settingsSave.withLock {
+            val settings = JSONObject(args).getJSONObject("settings")
+            val valid = withContext(Dispatchers.IO) { VpnAppRules(settings, packageName).canSave(packageManager) }
+            if (!valid) return@withLock Native.err(getString(R.string.vpn_select_installed_app))
             val wasConnected = withContext(Dispatchers.IO) { Connector.connected() }
-            if (wasConnected) disconnect()
             val reply = withContext(Dispatchers.IO) { Native.invoke(cmd, args) }
-            if (wasConnected) {
-                val r = connect()
-                if (r.contains("\"err\"")) r else reply
-            } else reply
+            if (wasConnected && JSONObject(reply).has("ok")) connect(restart = true) else reply
         }
         "read_clipboard" -> {
             val cm = getSystemService(ClipboardManager::class.java)

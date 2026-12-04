@@ -9,4 +9,5 @@
     <string name="notif_routes_down">Does not answer: %1$s. The sites its rules send there are blocked (not sent around the VPN).</string>
     <string name="disconnect">Disconnect</string>
     <string name="no_permission">VPN permission was not granted</string>
+    <string name="vpn_select_installed_app">Choose at least one installed app for “Only chosen”.</string>
 </resources>

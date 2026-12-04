@@ -527,7 +527,8 @@ select { cursor: pointer; }
   .picker { position: fixed; inset: calc(12px + env(safe-area-inset-top)) 10px calc(12px + env(safe-area-inset-bottom)); width: auto; height: auto; }
 }
 .picker-head { display: flex; justify-content: space-between; align-items: baseline; }
-.picker-list { flex: 1; overflow: auto; margin: 0 -8px; }
+.picker-list { flex: 1; min-height: 0; overflow: auto; margin: 0 -8px; }
+.picker > .modal-actions { flex-shrink: 0; }
 .app-item { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px; border-radius: 10px; cursor: pointer; }
 .app-item:hover { background: var(--panel-2); }
 .app-item img { width: 36px; height: 36px; border-radius: 9px; }

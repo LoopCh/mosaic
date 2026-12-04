@@ -405,7 +405,10 @@ async function reloadAround(fn, label) {
     return;
   }
   const r = await runOp('reloading', fn);
-  if (r.err) toast(t('toast.reloadFailed', errorText(parseError(r.err)).title), 'error', 6000);
+  if (r.err) {
+    const error = parseError(r.err);
+    toast(t('toast.reloadFailed', error.kind === 'other' ? error.detail : errorText(error).title), 'error', 6000);
+  }
   else { mosaicBurst(); toast(t('toast.reloaded', label, fmtSecs(r.secs)), 'ok', 3000); }
 }
 
@@ -2224,6 +2227,7 @@ function renderSettings() {
   $('#set-info').innerHTML = t('settings.info', esc(snap.data_dir), snap.is_admin ? t('yes') : t('no'));
 }
 $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, async () => {
+  if (busy()) return;
   const s = {
     ...snap.settings,
     ui_language: $('#set-lang').value,
@@ -2262,57 +2266,84 @@ $('#btn-app-check').addEventListener('click', (e) => withBusy(e.currentTarget, a
 }));
 
 // ------------------------------------------------------------------ apps (Android: which apps use the VPN)
-let appsCache = null;
 function renderAppsSummary() {
   const n = (snap.settings.apps || []).length;
   $('#set-apps-summary').textContent = n ? t('set.apps.count', n) : t('set.apps.none');
 }
-$('#btn-apps').addEventListener('click', () => {
+$('#btn-apps').addEventListener('click', async (event) => {
+  if (!snap || busy()) return;
+  const trigger = event.currentTarget;
+  const settingsMode = $('#set-appsmode');
   const chosen = new Set(snap.settings.apps || []);
+  let installedApps = null;
   const wrap = document.createElement('div');
   wrap.className = 'modal-wrap';
   wrap.innerHTML = `<div class="modal card picker" role="dialog" aria-modal="true">
     <div class="picker-head"><b>${esc(t('set.apps.list'))}</b><span class="muted small" id="pk-count"></span></div>
+    <select id="pk-mode" aria-label="${esc(t('set.apps.t'))}"></select>
+    <div class="muted small hidden" id="pk-note" role="status">${esc(t('set.apps.onlyRequired'))}</div>
     <input id="pk-filter" placeholder="${esc(t('set.apps.search'))}" />
     <div class="picker-list"><div class="muted picker-msg">${esc(t('set.apps.loading'))}</div></div>
-    <div class="modal-actions"><button class="btn ghost" data-a="0">${esc(t('dlg.cancel'))}</button><button class="btn primary" data-a="1">${esc(t('set.apps.done'))}</button></div>
+    <div class="modal-actions"><button class="btn ghost" data-a="0">${esc(t('dlg.cancel'))}</button><button class="btn primary" data-a="1" disabled>${esc(t('set.apps.done'))}</button></div>
   </div>`;
   const list = $('.picker-list', wrap);
-  const count = () => { $('#pk-count', wrap).textContent = t('set.apps.count', chosen.size); };
+  const filter = $('#pk-filter', wrap);
+  const mode = $('#pk-mode', wrap);
+  const note = $('#pk-note', wrap);
+  const save = $('[data-a="1"]', wrap);
+  mode.replaceChildren(...Array.from(settingsMode.options, (option) => option.cloneNode(true)));
+  mode.value = settingsMode.value;
+  const updateSelection = () => {
+    $('#pk-count', wrap).textContent = t('set.apps.count', chosen.size);
+    const emptyOnly = mode.value === 'only' && !chosen.size;
+    note.classList.toggle('hidden', !emptyOnly);
+    save.disabled = !installedApps || emptyOnly;
+  };
   const draw = () => {
-    if (!appsCache) return;
-    const f = $('#pk-filter', wrap).value.trim().toLowerCase();
+    if (!installedApps) return;
+    const f = filter.value.trim().toLowerCase();
     // Chosen apps first, then by name.
-    const apps = appsCache
+    const apps = installedApps
       .filter((a) => !f || a.name.toLowerCase().includes(f) || a.pkg.toLowerCase().includes(f))
       .sort((a, b) => (chosen.has(b.pkg) - chosen.has(a.pkg)) || a.name.localeCompare(b.name));
     list.innerHTML = apps.map((a) => `
-      <label class="app-item"><img src="${esc(a.icon || '')}" alt="" loading="lazy" /><span><span class="app-name">${esc(a.name)}</span><span class="muted small">${esc(a.pkg)}</span></span>
-      <input type="checkbox" data-pkg="${esc(a.pkg)}" ${chosen.has(a.pkg) ? 'checked' : ''} /></label>`).join('');
+      <label class="app-item">${a.icon ? `<img src="${esc(a.icon)}" alt="" loading="lazy" />` : '<span aria-hidden="true"></span>'}<span><span class="app-name">${esc(a.name)}</span><span class="muted small">${esc(a.pkg)}</span></span>
+      <input type="checkbox" data-pkg="${esc(a.pkg)}" ${chosen.has(a.pkg) ? 'checked' : ''} /></label>`).join('')
+      || `<div class="muted picker-msg">${esc(t('set.apps.empty'))}</div>`;
   };
   list.addEventListener('change', (ev) => {
     const pkg = ev.target.dataset.pkg;
     if (!pkg) return;
     if (ev.target.checked) chosen.add(pkg); else chosen.delete(pkg);
-    count();
+    updateSelection();
   });
-  $('#pk-filter', wrap).addEventListener('input', draw);
+  filter.addEventListener('input', draw);
+  mode.addEventListener('change', updateSelection);
   wrap.addEventListener('click', async (ev) => {
     const a = ev.target.closest('[data-a]');
-    if (!a) return;
+    if (!a || a.disabled || (a === save && busy())) return;
     wrap.remove();
     if (a.dataset.a !== '1') return;
-    let mode = $('#set-appsmode').value;
-    if (mode === 'all' && chosen.size) { mode = 'bypass'; $('#set-appsmode').value = mode; }
-    await applyChange({ ...snap.settings, apps_mode: mode, apps: [...chosen] }, t('set.apps.t'));
-    renderAppsSummary();
+    await withBusy(trigger, async () => {
+      await applyChange({ ...snap.settings, apps_mode: mode.value, apps: [...chosen] }, t('set.apps.t'));
+      settingsMode.value = snap.settings.apps_mode || 'all';
+      renderAppsSummary();
+    });
   });
   document.body.appendChild(wrap);
-  count();
-  // Open first, then load the list (it can take a moment on phones with many apps).
-  (appsCache ? Promise.resolve(appsCache) : invoke('list_apps'))
-    .then((apps) => { appsCache = apps; if (!apps.length) list.innerHTML = `<div class="muted picker-msg">${esc(t('set.apps.empty'))}</div>`; else draw(); })
-    .catch((err) => { list.innerHTML = `<div class="picker-msg" style="color:var(--bad)">${esc(String(err))}</div>`; });
+  updateSelection();
+  try {
+    installedApps = await invoke('list_apps');
+    if (!wrap.isConnected) return;
+    const listed = new Set(installedApps.map((app) => app.pkg));
+    for (const pkg of chosen) {
+      if (!listed.has(pkg)) installedApps.push({ pkg, name: t('set.apps.unlisted') });
+    }
+    draw();
+    updateSelection();
+  } catch (err) {
+    if (wrap.isConnected) list.innerHTML = `<div class="picker-msg" style="color:var(--bad)">${esc(String(err))}</div>`;
+  }
 });
 
 // ------------------------------------------------------------------ go

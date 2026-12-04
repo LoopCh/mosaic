@@ -1926,7 +1926,8 @@ impl Controller {
                     || (new.allow_lan && old.lan_password != new.lan_password)
                     || old.kill_switch != new.kill_switch)
         };
-        if restart {
+        // Android must rebuild its VPN interface through VpnService.
+        if restart && !cfg!(target_os = "android") {
             self.drop_session().await;
             self.connect().await?;
         }

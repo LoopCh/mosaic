@@ -8,4 +8,5 @@
     <string name="notif_routes_down">Не отвечает: %1$s. Сайты из его правил заблокированы (мимо VPN они не идут).</string>
     <string name="disconnect">Отключить</string>
     <string name="no_permission">Разрешение на VPN не выдано</string>
+    <string name="vpn_select_installed_app">Для режима «Только выбранные» укажите хотя бы одно установленное приложение.</string>
 </resources>

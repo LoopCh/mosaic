@@ -2,6 +2,12 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.6 — Android app selection
+
+- Save the selected apps and VPN mode together. Refresh the installed app list whenever the picker opens.
+- Require at least one installed app in “Only chosen” mode to prevent an empty allowlist from routing all apps through the VPN.
+- Apply settings to an active VPN in order and keep the picker controls visible above the keyboard and system bars on Android 15 and later.
+
 ## 0.13.5 — routing, profile saving, and subscriptions
 
 - Apply node removals immediately to new connections. Rules that explicitly target a removed node block traffic.

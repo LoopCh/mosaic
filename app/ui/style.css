@@ -22,10 +22,10 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-size: 14px; }
 body { overflow: hidden; user-select: none; -webkit-font-smoothing: antialiased; }
 button, input, select, textarea { font: inherit; color: inherit; }
-input, textarea, .logs, #view-logs.active { display: flex; flex-direction: column; height: 100%; }
+input, textarea, .logs, .logview { user-select: text; }
+#view-logs.active { display: flex; flex-direction: column; height: 100%; }
 .log-history:has(button:not(.hidden)) { margin-bottom: 8px; }
 #view-logs .logview { flex: 1; min-height: 120px; height: auto; }
-.logview { user-select: text; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .hidden { display: none !important; }
@@ -527,8 +527,16 @@ select { cursor: pointer; }
   .picker { position: fixed; inset: calc(12px + env(safe-area-inset-top)) 10px calc(12px + env(safe-area-inset-bottom)); width: auto; height: auto; }
 }
 .picker-head { display: flex; justify-content: space-between; align-items: baseline; }
+.picker-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.picker-modes label { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 44px;
+  padding: 6px 4px; border: 1px solid var(--line-2); border-radius: 9px; cursor: pointer; text-align: center; font-size: 12px; overflow-wrap: anywhere; }
+.picker-modes input { margin: 0; accent-color: var(--accent); }
+.picker > :not(.picker-list) { flex-shrink: 0; }
+.picker > .modal-actions { margin-top: 4px; }
 .picker-list { flex: 1; min-height: 0; overflow: auto; margin: 0 -8px; }
-.picker > .modal-actions { flex-shrink: 0; }
+@media (max-height: 430px) {
+  .picker { padding: 12px; gap: 6px; }
+}
 .app-item { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px; border-radius: 10px; cursor: pointer; }
 .app-item:hover { background: var(--panel-2); }
 .app-item img { width: 36px; height: 36px; border-radius: 9px; }

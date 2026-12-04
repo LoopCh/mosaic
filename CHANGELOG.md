@@ -2,6 +2,11 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.7 — Android app picker layout
+
+- Keep the search field at its normal height and leave room for the scrollable app list on small screens.
+- Open the app picker from the current VPN app mode and choose any of the three modes directly in the dialog.
+
 ## 0.13.6 — Android app selection
 
 - Save the selected apps and VPN mode together. Refresh the installed app list whenever the picker opens.

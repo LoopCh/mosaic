@@ -2210,7 +2210,6 @@ function renderSettings() {
   $('#set-tray').checked = s.close_to_tray !== false;
   $('#set-autostart').checked = !!s.autostart;
   $('#set-autoconnect').checked = !!s.auto_connect;
-  $('#set-appsmode').value = s.apps_mode || 'all';
   renderAppsSummary();
   $('#set-remotedns').value = s.remote_dns || '';
   $('#set-iprule').value = s.ip_rule_dns || 'remote';
@@ -2239,7 +2238,6 @@ $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, a
     close_to_tray: $('#set-tray').checked,
     autostart: $('#set-autostart').checked,
     auto_connect: $('#set-autoconnect').checked,
-    apps_mode: $('#set-appsmode').value,
     remote_dns: $('#set-remotedns').value.trim() || '1.1.1.1',
     ip_rule_dns: $('#set-iprule').value,
     startup_mode: $('#set-startup').value,
@@ -2266,21 +2264,24 @@ $('#btn-app-check').addEventListener('click', (e) => withBusy(e.currentTarget, a
 }));
 
 // ------------------------------------------------------------------ apps (Android: which apps use the VPN)
+const APP_MODES = ['all', 'bypass', 'only'];
 function renderAppsSummary() {
   const n = (snap.settings.apps || []).length;
+  $('#set-appsmode').textContent = t('set.apps.' + (snap.settings.apps_mode || 'all'));
   $('#set-apps-summary').textContent = n ? t('set.apps.count', n) : t('set.apps.none');
 }
-$('#btn-apps').addEventListener('click', async (event) => {
+async function openAppsPicker(event) {
   if (!snap || busy()) return;
   const trigger = event.currentTarget;
-  const settingsMode = $('#set-appsmode');
+  let mode = snap.settings.apps_mode || 'all';
   const chosen = new Set(snap.settings.apps || []);
   let installedApps = null;
   const wrap = document.createElement('div');
   wrap.className = 'modal-wrap';
   wrap.innerHTML = `<div class="modal card picker" role="dialog" aria-modal="true">
     <div class="picker-head"><b>${esc(t('set.apps.list'))}</b><span class="muted small" id="pk-count"></span></div>
-    <select id="pk-mode" aria-label="${esc(t('set.apps.t'))}"></select>
+    <div class="picker-modes" role="radiogroup" aria-label="${esc(t('set.apps.t'))}">${APP_MODES.map((value) =>
+      `<label><input type="radio" name="apps-mode" value="${value}" ${value === mode ? 'checked' : ''} />${esc(t('set.apps.' + value))}</label>`).join('')}</div>
     <div class="muted small hidden" id="pk-note" role="status">${esc(t('set.apps.onlyRequired'))}</div>
     <input id="pk-filter" placeholder="${esc(t('set.apps.search'))}" />
     <div class="picker-list"><div class="muted picker-msg">${esc(t('set.apps.loading'))}</div></div>
@@ -2288,16 +2289,13 @@ $('#btn-apps').addEventListener('click', async (event) => {
   </div>`;
   const list = $('.picker-list', wrap);
   const filter = $('#pk-filter', wrap);
-  const mode = $('#pk-mode', wrap);
   const note = $('#pk-note', wrap);
   const save = $('[data-a="1"]', wrap);
-  mode.replaceChildren(...Array.from(settingsMode.options, (option) => option.cloneNode(true)));
-  mode.value = settingsMode.value;
   const updateSelection = () => {
     $('#pk-count', wrap).textContent = t('set.apps.count', chosen.size);
-    const emptyOnly = mode.value === 'only' && !chosen.size;
+    const emptyOnly = mode === 'only' && !chosen.size;
     note.classList.toggle('hidden', !emptyOnly);
-    save.disabled = !installedApps || emptyOnly;
+    save.disabled = emptyOnly;
   };
   const draw = () => {
     if (!installedApps) return;
@@ -2318,15 +2316,17 @@ $('#btn-apps').addEventListener('click', async (event) => {
     updateSelection();
   });
   filter.addEventListener('input', draw);
-  mode.addEventListener('change', updateSelection);
+  $('.picker-modes', wrap).addEventListener('change', (event) => {
+    mode = event.target.value;
+    updateSelection();
+  });
   wrap.addEventListener('click', async (ev) => {
     const a = ev.target.closest('[data-a]');
     if (!a || a.disabled || (a === save && busy())) return;
     wrap.remove();
     if (a.dataset.a !== '1') return;
     await withBusy(trigger, async () => {
-      await applyChange({ ...snap.settings, apps_mode: mode.value, apps: [...chosen] }, t('set.apps.t'));
-      settingsMode.value = snap.settings.apps_mode || 'all';
+      await applyChange({ ...snap.settings, apps_mode: mode, apps: [...chosen] }, t('set.apps.t'));
       renderAppsSummary();
     });
   });
@@ -2344,7 +2344,9 @@ $('#btn-apps').addEventListener('click', async (event) => {
   } catch (err) {
     if (wrap.isConnected) list.innerHTML = `<div class="picker-msg" style="color:var(--bad)">${esc(String(err))}</div>`;
   }
-});
+}
+$('#set-appsmode').addEventListener('click', openAppsPicker);
+$('#btn-apps').addEventListener('click', openAppsPicker);
 
 // ------------------------------------------------------------------ go
 document.addEventListener('keydown', (e) => {

@@ -2,6 +2,15 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.8 — Tailscale direct connections
+
+- **Tailscale on Linux** no longer falls back to DERP relays while Mosaic TUN is on. Tailscale's own UDP
+  (endpoint discovery, peers) goes around the tunnel, so peers connect directly; its TCP still follows the
+  rules. The setting *Tailscale: direct connections* is on by default; while the kill switch blocks, this
+  traffic is blocked like everything else.
+- **Linux TUN** uses the updated helper bundled in the platform packages. AppImage users can extract and
+  install the matching helper using the [Linux TUN setup instructions](docs/BUILDING.md#tun-permissions).
+
 ## 0.13.7 — Android app picker layout
 
 - Keep the search field at its normal height and leave room for the scrollable app list on small screens.

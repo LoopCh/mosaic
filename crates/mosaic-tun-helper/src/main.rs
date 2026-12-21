@@ -6,7 +6,8 @@
 //!      Mosaic process can attach to it (TUNSETIFF on an interface you own needs no rights);
 //!   2. after Mosaic has attached ("go" on stdin), sets the routes: 0/1 + 128/1 into the
 //!      TUN, /32 bypass routes for node servers via the physical gateway, the system's DNS
-//!      servers into the TUN, and the interface DNS in systemd-resolved;
+//!      servers into the TUN, the interface DNS in systemd-resolved, and — unless Mosaic says
+//!      otherwise ("ts") — the rules that let Tailscale's own UDP go around the tunnel;
 //!   3. waits for Mosaic's word on stdin and then:
 //!      * `stop` — removes everything (Mosaic disconnected or quit);
 //!      * `hold` — exits and leaves the interface and its routes (Mosaic reconnects; the
@@ -17,6 +18,17 @@
 //!   `clean-v2` removes a left-over interface (the user lifts the kill switch).
 //!
 //! Protocol on stdout: `created`, then `ready`, or `error: …`; `warn: …` lines are logged.
+//!
+//! Tailscale. Its daemon marks every packet it sends itself with fwmark 0x80000 and keeps
+//! them out of its own tunnel with policy rules (pref 52xx: "marked → main"). Mosaic's 0/1
+//! routes live in `main`, so those packets would enter Mosaic's TUN: UDP leaves a userspace
+//! stack from another port, no peer can reach it back, and Tailscale falls back to DERP relays.
+//! While Mosaic reads the TUN, two rules *before* Tailscale's own send marked **UDP** around
+//! it instead: `main` without the routes into Mosaic (they are skipped by the interface group),
+//! then a small table with the physical default route. Tailscale's addresses stay unreachable
+//! there, exactly as Tailscale's own rules make them; marked TCP (control plane, DERP) still
+//! follows the user's rules. The rules go away with the tunnel: while the kill switch blocks,
+//! Tailscale's UDP is blocked like everything else.
 //!
 //! What it does at the end (stop, hold, Mosaic gone, a signal) is also appended to Mosaic's
 //! log file (`MOSAIC_LOG`): when Mosaic is killed, nobody else is left to say what happened.
@@ -36,7 +48,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::io::{BufRead, Write};
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -50,6 +62,22 @@ mod imp {
     const BYPASS_PROTO: &str = "243";
     const BYPASS_METRIC: &str = "42759";
     const GUARD_ROUTES: &[(&str, &str)] = &[("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")];
+
+    /// Tailscale's "bypass mark": every packet its daemon sends itself carries it.
+    const TS_MARK: &str = "0x80000/0xff0000";
+    /// Tailscale's rules start at base + 10; ours go right before its base.
+    const TS_BASE: u32 = 5200;
+    /// Interface group of the TUN: the rule for marked UDP skips routes into it.
+    const TUN_GROUP: &str = "42759";
+    /// Where marked UDP goes when `main` offers nothing but the route into Mosaic.
+    const EXEMPT_TABLE: &str = "42759";
+    const EXEMPT_METRIC: &str = "42759";
+    /// Tailscale addresses are unreachable for its own traffic there, as in its own rules.
+    const TAILNET_V4: &str = "100.64.0.0/10";
+    const TAILNET_V6: &str = "fd7a:115c:a1e0::/48";
+    /// Addresses that never exist — to ask the kernel where marked UDP goes.
+    const PROBE_V4: &str = "203.0.113.10";
+    const PROBE_V6: &str = "2001:db8::10";
 
     const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
     const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
@@ -239,16 +267,20 @@ mod imp {
     }
 
     fn physical_route<'a>(phys: &'a str, gw: &'a str) -> Result<(&'a str, &'a str), String> {
-        if phys.is_empty() || phys.len() >= 16 || phys == TUN_NAME || phys == "lo"
-            || !phys.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            || !Path::new("/sys/class/net").join(phys).exists()
-        {
+        if !valid_interface(phys) {
             return Err("invalid physical interface".into());
         }
         if gw != "-" && gw.parse::<Ipv4Addr>().is_err() {
             return Err("invalid IPv4 gateway".into());
         }
         Ok((phys, gw))
+    }
+
+    /// A network device Mosaic may route through: exists, and is not its own TUN.
+    fn valid_interface(name: &str) -> bool {
+        !name.is_empty() && name.len() < 16 && name != TUN_NAME && name != "lo"
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && Path::new("/sys/class/net").join(name).exists()
     }
 
     fn set_bypass(ip: &Ip, phys: &str, gw: &str, bypass: &[Ipv4Addr]) -> Result<(), String> {
@@ -262,6 +294,123 @@ mod imp {
             ip.run(&args)?;
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------ Tailscale
+
+    /// The priority of Tailscale's first rule ("fwmark 0x80000 …" = its base + 10) as
+    /// `ip rule show` lists it; 5200 — the base Tailscale uses — while it is not running.
+    fn exempt_base(rules: &str) -> u32 {
+        rules.lines()
+            .filter_map(|line| {
+                let f: Vec<_> = line.split_whitespace().collect();
+                let pref = f.first()?.strip_suffix(':')?.parse::<u32>().ok()?;
+                let mark = f.windows(2).find(|w| w[0] == "fwmark").map(|w| w[1])?;
+                (mark.split('/').next() == Some("0x80000")).then_some(pref)
+            })
+            .min()
+            .map_or(TS_BASE, |first| TS_BASE.min(first.saturating_sub(10)))
+    }
+
+    /// (gateway or "-", device) of the system's IPv6 default route — on `phys` when it has one.
+    fn v6_default(routes: &str, phys: &str) -> Option<(String, String)> {
+        let parts = |l: &str| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            let dev = f.windows(2).find(|w| w[0] == "dev").map(|w| w[1])?;
+            let gw = f.windows(2).find(|w| w[0] == "via").map(|w| w[1]);
+            Some((gw, dev))
+        };
+        let defaults: Vec<&str> = routes.lines().filter(|l| l.starts_with("default")).collect();
+        let (gw, dev) = defaults.iter().copied().filter_map(parts).find(|(_, d)| *d == phys)
+            .or_else(|| defaults.first().copied().and_then(parts))?;
+        let gw = match gw {
+            Some(g) if g.parse::<Ipv6Addr>().is_ok() => g.to_string(),
+            Some(_) => return None,
+            None => "-".to_string(),
+        };
+        Some((gw, dev.to_string()))
+    }
+
+    /// The two rules and the table of one address family; `Err` = it did not take.
+    /// Returns the priority the rules were given.
+    fn exempt_family(ip: &Ip, family: &str, phys: &str, gw: &str, tailnet: &str, probe: &str) -> Result<u32, String> {
+        let base = exempt_base(&ip.read(&[family, "-N", "rule", "show"])?);
+        let (first, second) = (base.to_string(), (base + 1).to_string());
+        let mut args = vec![family, "route", "replace", "default"];
+        if gw != "-" {
+            args.extend(["via", gw]);
+        }
+        args.extend(["dev", phys, "table", EXEMPT_TABLE, "proto", BYPASS_PROTO, "metric", EXEMPT_METRIC]);
+        ip.run(&args)?;
+        ip.run(&[family, "route", "replace", "unreachable", tailnet, "table", EXEMPT_TABLE, "proto", BYPASS_PROTO, "metric", EXEMPT_METRIC])?;
+        ip.run(&[family, "rule", "add", "pref", &first, "fwmark", TS_MARK, "ipproto", "udp", "lookup", "main", "suppress_ifgroup", TUN_GROUP])?;
+        ip.run(&[family, "rule", "add", "pref", &second, "fwmark", TS_MARK, "ipproto", "udp", "lookup", EXEMPT_TABLE])?;
+        if marked_udp_goes_into_tun(ip, family, probe)? {
+            return Err(format!("{probe} is still routed into the tunnel"));
+        }
+        Ok(base)
+    }
+
+    /// Ask the kernel where Tailscale's UDP to a public address goes now.
+    fn marked_udp_goes_into_tun(ip: &Ip, family: &str, probe: &str) -> Result<bool, String> {
+        let out = ip.read(&[family, "route", "get", probe, "mark", "0x80000", "ipproto", "udp"])?;
+        let f: Vec<_> = out.split_whitespace().collect();
+        Ok(f.windows(2).any(|w| w == ["dev", TUN_NAME]))
+    }
+
+    fn remove_exempt_family(ip: &Ip, family: &str) -> Result<(), String> {
+        for (table, grouped) in [(EXEMPT_TABLE, false), ("main", true)] {
+            // One `ip rule del` takes one rule.
+            for _ in 0..4 {
+                let mut args = vec![family, "rule", "del", "fwmark", TS_MARK, "ipproto", "udp", "table", table];
+                if grouped {
+                    args.extend(["suppress_ifgroup", TUN_GROUP]);
+                }
+                if ip.run(&args).is_err() {
+                    break;
+                }
+            }
+        }
+        ip.run(&[family, "route", "flush", "table", EXEMPT_TABLE, "proto", BYPASS_PROTO])
+    }
+
+    /// Undo `install_exempt` — whatever priority its rules received.
+    fn remove_exempt(ip: &Ip) -> Result<(), String> {
+        remove_exempt_family(ip, "-4")?;
+        remove_exempt_family(ip, "-6")
+    }
+
+    /// Let Tailscale's own UDP skip the tunnel, so that peers connect directly instead of
+    /// through DERP relays. `Err` = it did not work, and nothing stays behind. Ok: what was
+    /// done, for the log.
+    fn install_exempt(ip: &Ip, phys: &str, gw: &str, ipv6: bool) -> Result<String, String> {
+        // Routes into Mosaic belong to this group, so the first rule can skip them.
+        ip.run(&["link", "set", "dev", TUN_NAME, "group", TUN_GROUP])?;
+        let v4 = match exempt_family(ip, "-4", phys, gw, TAILNET_V4, PROBE_V4) {
+            Ok(base) => format!("IPv4: rules pref {base}/{}", base + 1),
+            Err(e) => {
+                let _ = remove_exempt(ip);
+                return Err(e);
+            }
+        };
+        let mut report = vec![v4];
+        if ipv6 {
+            // IPv6 goes the same way when the system has IPv6 internet; without it there is
+            // nothing to go around the tunnel with.
+            let v6 = ip.read(&["-6", "route", "show", "default"]).map_err(|e| format!("IPv6 skipped: {e}")).and_then(|routes| {
+                match v6_default(&routes, phys) {
+                    Some((gw6, dev)) if valid_interface(&dev) => exempt_family(ip, "-6", &dev, &gw6, TAILNET_V6, PROBE_V6)
+                        .map(|base| format!("IPv6: rules pref {base}/{}", base + 1))
+                        .map_err(|e| format!("IPv6 skipped: {e}")),
+                    _ => Ok("no IPv6 internet".into()),
+                }
+            });
+            if let Err(e) = v6 {
+                let _ = remove_exempt_family(ip, "-6");
+                report.push(e);
+            }
+        }
+        Ok(report.join(" · "))
     }
 
     fn ip_command() -> Result<Ip, String> {
@@ -371,18 +520,18 @@ mod imp {
         }
     }
 
-    /// Arguments: run-v2 <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> [ks]
+    /// Arguments: run-v3 <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> <ks|-> <ts|->
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("--protocol") {
-            println!("3");
+            println!("4");
             return;
         }
         let result = match args.first().map(String::as_str) {
             Some("clean-v2") if args.len() == 1 => clean(),
             Some("bypass-v2") if args.len() == 4 => prepare_bypass(&args[1], &args[2], &args[3]),
             Some("guard-v3") if args.len() == 3 => refresh_held_guard(&args[1], &args[2]),
-            Some("run-v2") => helper(&args[1..]),
+            Some("run-v3") => helper(&args[1..]),
             _ => Err("mosaic-tun-helper is started by Mosaic".into()),
         };
         if let Err(e) = result {
@@ -411,6 +560,7 @@ mod imp {
             ip.run(&["link", "del", TUN_NAME])?;
         }
         remove_guard(&ip)?;
+        remove_exempt(&ip)?;
         ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
         say("clean");
         Ok(())
@@ -422,15 +572,16 @@ mod imp {
     }
 
     fn helper(args: &[String]) -> Result<(), String> {
-        if !(5..=6).contains(&args.len()) {
-            return Err("usage: run-v2 <if> <gw|-> <bypass> <dns> <ipv6> [ks]".into());
+        if args.len() != 7 {
+            return Err("usage: run-v3 <if> <gw|-> <bypass> <dns> <ipv6> <ks|-> <ts|->".into());
         }
         let uid = unsafe { libc::getuid() };
         let (phys, gw) = physical_route(&args[0], &args[1])?;
         let bypass = split_list::<Ipv4Addr>(&args[2])?;
         let dns_routes = split_list::<IpAddr>(&args[3])?;
         let ipv6 = args[4] == "1";
-        let kill_switch = args.get(5).map(String::as_str) == Some("ks");
+        let kill_switch = args[5] == "ks";
+        let tailscale = args[6] == "ts";
 
         let ip = ip_command()?;
         let rx = events();
@@ -442,6 +593,8 @@ mod imp {
         create_persistent(TUN_NAME, uid)?;
         let mut keep = exists && kill_switch;
         let res = (|| -> Result<(), String> {
+            // Nothing from an earlier session that did not get to clean up.
+            remove_exempt(&ip)?;
             if kill_switch {
                 install_guard(&ip, phys)?;
             }
@@ -473,6 +626,15 @@ mod imp {
             if ipv6 {
                 for half in ["::/1", "8000::/1"] {
                     ip.run(&["-6", "route", "replace", half, "dev", TUN_NAME])?;
+                }
+            }
+            if tailscale {
+                // Tailscale's own UDP would otherwise be re-sent from inside the tunnel and
+                // no peer could reach it: relays only. A failure here is not a reason to
+                // refuse the connection — Tailscale works through its relays, as before.
+                match install_exempt(&ip, phys, gw, ipv6) {
+                    Ok(what) => say(&format!("Tailscale: its own UDP goes around the tunnel ({what}, table {EXEMPT_TABLE})")),
+                    Err(e) => say(&format!("warn: Tailscale's UDP still enters the tunnel, so peers connect through relays: {e}")),
                 }
             }
             // systemd-resolved: send all names to the tunnel (the "~." routing domain makes this
@@ -530,16 +692,51 @@ mod imp {
             Ok(())
         })();
         if keep {
-            // The interface and its routes stay: all traffic goes into a tunnel nobody reads.
-            return res;
+            // The interface and its routes stay: all traffic goes into a tunnel nobody reads —
+            // Tailscale's UDP included, like any other.
+            return remove_exempt(&ip).and(res);
         }
         ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
         ip.run(&["link", "del", TUN_NAME])?;
         remove_guard(&ip)?;
+        remove_exempt(&ip)?;
         log("info", "interface removed");
         if let Err(e) = &res {
             log("error", e);
         }
         res
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn rules_go_right_before_tailscale_s() {
+            let tailscale = "5210:\tfrom all fwmark 0x80000/0xff0000 lookup main\n5230:\tfrom all fwmark 0x80000/0xff0000 lookup default\n";
+            assert_eq!(exempt_base(&format!("0:\tfrom all lookup local\n{tailscale}32766:\tfrom all lookup main\n")), 5200);
+            // Not running yet: its usual base.
+            assert_eq!(exempt_base("0:\tfrom all lookup local\n32766:\tfrom all lookup main\n"), 5200);
+            assert_eq!(exempt_base(""), 5200);
+            // A shifted base (Tailscale moves to 13xx on some routers): before it all the same.
+            assert_eq!(exempt_base("1310:\tfrom all fwmark 0x80000/0xff0000 lookup main\n"), 1300);
+            // Without the mask, as an older `ip` prints it.
+            assert_eq!(exempt_base("5210:\tfrom all fwmark 0x80000 lookup main\n"), 5200);
+            // Another program's mark is not Tailscale's.
+            assert_eq!(exempt_base(&format!("100:\tfrom all fwmark 0x8000/0xff00 lookup 1\n{tailscale}")), 5200);
+        }
+
+        #[test]
+        fn ipv6_default_route_prefers_the_physical_interface() {
+            let ra = "default via fe80::1 dev wlan0 proto ra metric 1024 expires 1234sec\ndefault via fe80::2 dev enp4s0 proto ra metric 100\n";
+            assert_eq!(v6_default(ra, "enp4s0"), Some(("fe80::2".into(), "enp4s0".into())));
+            // Only another device has one.
+            assert_eq!(v6_default("default via fe80::1 dev wlan0 metric 1024\n", "enp4s0"), Some(("fe80::1".into(), "wlan0".into())));
+            // On-link, without a gateway.
+            assert_eq!(v6_default("default dev ppp0 metric 1\n", "enp4s0"), Some(("-".into(), "ppp0".into())));
+            // Only specific routes: no IPv6 internet.
+            assert_eq!(v6_default("2001:db8::/32 dev wg0\n", "enp4s0"), None);
+            assert_eq!(v6_default("", "enp4s0"), None);
+        }
     }
 }

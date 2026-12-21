@@ -32,6 +32,8 @@ pub struct NativeParams {
     pub helper: Option<std::path::PathBuf>,
     /// Linux: the helper keeps the interface (and so blocks traffic) if Mosaic crashes.
     pub kill_switch: bool,
+    /// Linux: the helper lets Tailscale's own UDP skip the tunnel (`Settings::tailscale_bypass`).
+    pub tailscale_bypass: bool,
     pub routing: SharedRouting,
     pub stats: Arc<Stats>,
     pub logs: Arc<LogBuf>,
@@ -711,11 +713,12 @@ mod linux_side {
         let dns: Vec<String> = linux_tun::resolv_nameservers().iter().map(|ip| ip.to_string()).filter(|ip| !bypass.contains(ip)).collect();
         let join = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
         p.logs.push(format!(
-            "[tun] physical interface {phys} (gateway {}) · {} bypass routes · DNS into the tunnel: {} · kill switch {}",
+            "[tun] physical interface {phys} (gateway {}) · {} bypass routes · DNS into the tunnel: {} · kill switch {} · Tailscale {}",
             gw.map(|g| g.to_string()).unwrap_or_else(|| "-".into()),
             bypass.len(),
             join(&dns),
-            if p.kill_switch { "on (the helper keeps the interface if Mosaic stops)" } else { "off" }
+            if p.kill_switch { "on (the helper keeps the interface if Mosaic stops)" } else { "off" },
+            if p.tailscale_bypass { "its own UDP goes around the tunnel" } else { "in the tunnel, like any other app" }
         ));
         let mut cmd = Command::new(&exe);
         if let Some(path) = p.logs.file_path() {
@@ -730,6 +733,7 @@ mod linux_side {
             .arg(join(&dns))
             .arg("1")
             .arg(if p.kill_switch { "ks" } else { "-" })
+            .arg(if p.tailscale_bypass { "ts" } else { "-" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

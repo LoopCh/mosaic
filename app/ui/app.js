@@ -382,7 +382,8 @@ function needsRestart(a, b) {
   if (!snap.status.connected) return false;
   if (isAndroid()) return true; // the VPN service reconnects on every change
   return a.mode !== b.mode || a.listen_port !== b.listen_port || !!a.kill_switch !== !!b.kill_switch
-    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan || a.lan_password !== b.lan_password;
+    || a.direct_dns !== b.direct_dns || a.dns_leak_protection !== b.dns_leak_protection || a.allow_lan !== b.allow_lan || a.lan_password !== b.lan_password
+    || (snap.platform === 'linux' && !!a.tailscale_bypass !== !!b.tailscale_bypass);
 }
 
 /// Save settings. A change that needs a reconnect shows it (mosaic reshuffles, steps,
@@ -2204,6 +2205,7 @@ function renderSettings() {
   $('#set-quic').checked = s.block_quic;
   $('#set-webrtc').checked = s.webrtc_protection !== false;
   $('#set-ks').checked = !!s.kill_switch;
+  $('#set-tailscale').checked = s.tailscale_bypass !== false;
   renderKsNote();
   if (isAndroid()) renderAndroidLockdown();
   $('#set-dnsleak').checked = s.dns_leak_protection !== false;
@@ -2234,6 +2236,7 @@ $('#settings-save').addEventListener('click', (e) => withBusy(e.currentTarget, a
     block_quic: $('#set-quic').checked,
     webrtc_protection: $('#set-webrtc').checked,
     kill_switch: $('#set-ks').checked,
+    tailscale_bypass: $('#set-tailscale').checked,
     dns_leak_protection: $('#set-dnsleak').checked,
     close_to_tray: $('#set-tray').checked,
     autostart: $('#set-autostart').checked,

@@ -463,6 +463,9 @@ pub struct Settings {
     /// TUN: STUN (WebRTC address discovery) always goes through the active node, even when
     /// a rule sends the destination direct — otherwise a web page learns the real IP.
     pub webrtc_protection: bool,
+    /// TUN (Linux): Tailscale's own UDP skips the tunnel, so that peers connect directly
+    /// instead of through DERP relays. Tailscale's TCP still follows the rules.
+    pub tailscale_bypass: bool,
     /// TUN: if the tunnel goes down without the user disconnecting (Mosaic crashed, a
     /// reconnect failed), block all traffic outside it instead of letting it leak.
     pub kill_switch: bool,
@@ -501,6 +504,7 @@ impl Default for Settings {
             apps_mode: AppsMode::All,
             apps: Vec::new(),
             webrtc_protection: true,
+            tailscale_bypass: true,
             kill_switch: false,
             verbose_log: false,
         }
@@ -569,6 +573,14 @@ mod tests {
         assert_eq!(settings.mode, Mode::Tun);
         assert_eq!(settings.listen_port, 8000);
         assert!(settings.kill_switch);
+        // Profiles from before Tailscale support: on, like the default.
+        assert!(settings.tailscale_bypass);
         assert!(serde_json::to_value(settings).unwrap().get("tun_stack").is_none());
+    }
+
+    #[test]
+    fn tailscale_bypass_can_be_turned_off() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({ "tailscale_bypass": false })).unwrap();
+        assert!(!settings.tailscale_bypass);
     }
 }

@@ -1008,6 +1008,7 @@ impl Controller {
         #[cfg(target_os = "linux")]
         {
             let _ = writeln!(r, "{}", crate::linux_tun::route_check().summary());
+            let _ = writeln!(r, "Tailscale UDP: {}", crate::linux_tun::marked_udp_route().unwrap_or_else(|| "unknown (iproute2 did not answer)".into()));
             for l in crate::linux_tun::ip_snapshot() {
                 let _ = writeln!(r, "{l}");
             }
@@ -1924,7 +1925,9 @@ impl Controller {
                     || old.dns_leak_protection != new.dns_leak_protection
                     || old.allow_lan != new.allow_lan
                     || (new.allow_lan && old.lan_password != new.lan_password)
-                    || old.kill_switch != new.kill_switch)
+                    || old.kill_switch != new.kill_switch
+                    // The TUN helper sets the rules for it when the tunnel comes up.
+                    || (cfg!(target_os = "linux") && old.tailscale_bypass != new.tailscale_bypass))
         };
         // Android must rebuild its VPN interface through VpnService.
         if restart && !cfg!(target_os = "android") {
@@ -2159,6 +2162,11 @@ impl Controller {
             return Err("TUN mode requires running Mosaic as administrator".into());
         }
         self.logs.push("[hub] connecting…");
+        // Only Linux has the rules that send Tailscale's own UDP around the tunnel.
+        #[cfg(target_os = "linux")]
+        let tailscale = format!(" · Tailscale bypass {}", on_off(settings.tailscale_bypass));
+        #[cfg(not(target_os = "linux"))]
+        let tailscale = "";
         {
             let st = &g.state;
             let node = st.selected.as_ref().and_then(|id| st.nodes.iter().find(|n| &n.id == id)).map(|n| n.name.clone()).unwrap_or_else(|| "none".into());
@@ -2173,7 +2181,7 @@ impl Controller {
             };
             self.logs.push(format!(
                 "[hub] session: mode {:?} · node {node} · kill switch {ks} · WebRTC protection {} · DNS leak protection {} · \
-                 block QUIC {} · LAN {} · final → {} · direct DNS {} · remote DNS {} · rules {} on · smart connect {} · verbose log {}",
+                 block QUIC {} · LAN {} · final → {} · direct DNS {} · remote DNS {} · rules {} on · smart connect {} · verbose log{}{tailscale}",
                 settings.mode,
                 on_off(settings.webrtc_protection),
                 on_off(settings.dns_leak_protection),
@@ -2299,7 +2307,7 @@ impl Controller {
                 ));
                 Ok(())
             }
-            Mode::Tun => self.start_native(&mut s, &nodes, settings.kill_switch && kill_switch_supported(&settings)).await,
+            Mode::Tun => self.start_native(&mut s, &nodes, settings.kill_switch && kill_switch_supported(&settings), settings.tailscale_bypass && cfg!(target_os = "linux")).await,
         };
         if let Err(e) = res {
             self.teardown(s).await;
@@ -2541,7 +2549,7 @@ impl Controller {
     }
 
     #[cfg(feature = "native-tun")]
-    async fn start_native(&self, s: &mut Session, nodes: &[Node], st_kill_switch: bool) -> Result<(), String> {
+    async fn start_native(&self, s: &mut Session, nodes: &[Node], st_kill_switch: bool, tailscale_bypass: bool) -> Result<(), String> {
         let params = crate::tun_native::NativeParams {
             server_domains: server_domains(nodes),
             // Linux: the engines got their servers as IPs (pinned); the direct DNS server is not
@@ -2560,6 +2568,7 @@ impl Controller {
             #[cfg(not(target_os = "linux"))]
             helper: None,
             kill_switch: st_kill_switch,
+            tailscale_bypass,
             routing: s.hub.shared(),
             stats: self.stats.clone(),
             logs: self.logs.clone(),
@@ -2570,7 +2579,7 @@ impl Controller {
     }
 
     #[cfg(not(feature = "native-tun"))]
-    async fn start_native(&self, _s: &mut Session, _nodes: &[Node], _kill_switch: bool) -> Result<(), String> {
+    async fn start_native(&self, _s: &mut Session, _nodes: &[Node], _kill_switch: bool, _tailscale_bypass: bool) -> Result<(), String> {
         Err("This build has no native TUN stack".into())
     }
 

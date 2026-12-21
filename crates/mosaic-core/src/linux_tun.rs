@@ -4,7 +4,9 @@
 //!      Mosaic process can attach to it (TUNSETIFF on an interface you own needs no rights);
 //!   2. after Mosaic has attached ("go"), sets the routes: 0/1 + 128/1 into the TUN,
 //!      /32 bypass routes for node servers via the physical gateway, the system's DNS
-//!      servers into the TUN, and the interface DNS in systemd-resolved;
+//!      servers into the TUN, the interface DNS in systemd-resolved — and, unless the user
+//!      turned it off, the rules that send Tailscale's own UDP around the tunnel
+//!      (`Settings::tailscale_bypass`), so that Tailscale peers connect directly;
 //!   3. waits until its stdin closes (Mosaic disconnected, quit or crashed) and removes
 //!      everything again.
 //! Mosaic's own direct sockets are bound to the physical interface (SO_BINDTODEVICE),
@@ -16,8 +18,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 pub const TUN_NAME: &str = "Mosaic";
-pub const HELPER_ARG: &str = "run-v2";
+pub const HELPER_ARG: &str = "run-v3";
 pub const CLEAN_ARG: &str = "clean-v2";
+/// The helper's protocol: 4 — `run-v3` with the Tailscale flag.
+const HELPER_PROTOCOL: &[u8] = b"4\n";
+/// Routing table where the helper keeps the route for Tailscale's marked UDP.
+pub const EXEMPT_TABLE: &str = "42759";
 
 // ---------------------------------------------------------------- shared helpers (both sides)
 
@@ -59,7 +65,7 @@ pub fn helper_binary() -> Result<PathBuf, String> {
     ["/usr/bin/mosaic-tun-helper", "/usr/local/libexec/mosaic/mosaic-tun-helper"]
         .iter()
         .filter_map(|path| crate::linux::system_binary(Path::new(path)).ok())
-        .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == b"3\n"))
+        .find(|path| std::process::Command::new(path).arg("--protocol").output().is_ok_and(|out| out.status.success() && out.stdout == HELPER_PROTOCOL))
         .ok_or_else(|| {
             let setup = "https://github.com/LoopCh/mosaic/blob/main/docs/BUILDING.md#tun-permissions";
             if std::env::var_os("APPIMAGE").is_some() {
@@ -248,6 +254,14 @@ pub(crate) fn guard_routes() -> GuardRoutes {
     guard
 }
 
+/// Where the kernel sends Tailscale's own UDP (fwmark 0x80000) to a public address right now.
+/// `dev Mosaic` means it enters the tunnel and peers can only connect through relays.
+pub fn marked_udp_route() -> Option<String> {
+    let ip = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"].iter().map(Path::new).find(|p| p.is_file())?;
+    let out = std::process::Command::new(ip).args(["-4", "route", "get", "203.0.113.10", "mark", "0x80000", "ipproto", "udp"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+}
+
 /// `ip route`, `ip -6 route` and `ip rule` as text (for the log and the diagnostic report:
 /// other VPNs, Tailscale and policy routing show up here).
 pub fn ip_snapshot() -> Vec<String> {
@@ -257,6 +271,7 @@ pub fn ip_snapshot() -> Vec<String> {
     let mut out = Vec::new();
     for args in [&["-4", "route", "show"][..], &["-6", "route", "show"][..],
         &["-4", "route", "show", "table", "42760"][..], &["-6", "route", "show", "table", "42760"][..],
+        &["-4", "route", "show", "table", EXEMPT_TABLE][..], &["-6", "route", "show", "table", EXEMPT_TABLE][..],
         &["-4", "rule", "show"][..], &["-6", "rule", "show"][..], &["-br", "link", "show"][..]] {
         out.push(format!("$ ip {}", args.join(" ")));
         match std::process::Command::new(ip).args(args).output() {

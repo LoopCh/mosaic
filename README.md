@@ -218,6 +218,16 @@ Windows, or `sudo ip link del Mosaic` on Linux.
 </details>
 
 <details>
+<summary><b>Tailscale connects only through relays (“via DERP”), never directly</b></summary>
+
+Tailscale needs UDP, and a tunnel read by a userspace stack sends UDP from another port — no peer can
+reach it back. On Linux, Mosaic sends Tailscale's own UDP around the tunnel instead
+(Settings → TUN → *Tailscale: direct connections*, on by default): peers connect directly, and Tailscale's
+TCP still follows your rules. A Mosaic rule cannot do this: rules only see traffic that is already inside
+the tunnel.
+</details>
+
+<details>
 <summary><b>Something does not work — how do I report it?</b></summary>
 
 Open *Logs → Diagnostic report*. It is saved to *Downloads* and copied to the clipboard (on Android it opens the

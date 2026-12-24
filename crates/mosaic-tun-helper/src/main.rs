@@ -312,17 +312,19 @@ mod imp {
             .map_or(TS_BASE, |first| TS_BASE.min(first.saturating_sub(10)))
     }
 
+    /// (gateway, device) as `ip route show` names them in one line.
+    fn route_parts(line: &str) -> Option<(Option<&str>, &str)> {
+        let f: Vec<_> = line.split_whitespace().collect();
+        let dev = f.windows(2).find(|w| w[0] == "dev").map(|w| w[1])?;
+        let gw = f.windows(2).find(|w| w[0] == "via").map(|w| w[1]);
+        Some((gw, dev))
+    }
+
     /// (gateway or "-", device) of the system's IPv6 default route — on `phys` when it has one.
     fn v6_default(routes: &str, phys: &str) -> Option<(String, String)> {
-        let parts = |l: &str| {
-            let f: Vec<_> = l.split_whitespace().collect();
-            let dev = f.windows(2).find(|w| w[0] == "dev").map(|w| w[1])?;
-            let gw = f.windows(2).find(|w| w[0] == "via").map(|w| w[1]);
-            Some((gw, dev))
-        };
         let defaults: Vec<&str> = routes.lines().filter(|l| l.starts_with("default")).collect();
-        let (gw, dev) = defaults.iter().copied().filter_map(parts).find(|(_, d)| *d == phys)
-            .or_else(|| defaults.first().copied().and_then(parts))?;
+        let (gw, dev) = defaults.iter().copied().filter_map(route_parts).find(|(_, d)| *d == phys)
+            .or_else(|| defaults.first().copied().and_then(route_parts))?;
         let gw = match gw {
             Some(g) if g.parse::<Ipv6Addr>().is_ok() => g.to_string(),
             Some(_) => return None,

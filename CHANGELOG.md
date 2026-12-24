@@ -2,7 +2,7 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
-## 0.13.8 — Tailscale direct connections
+## 0.13.9 — Tailscale direct connections
 
 - **Tailscale on Linux** no longer falls back to DERP relays while Mosaic TUN is on. Tailscale's own UDP
   (endpoint discovery, peers) goes around the tunnel, so peers connect directly; its TCP still follows the

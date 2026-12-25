@@ -30,6 +30,8 @@ pub mod model;
 pub mod net;
 pub mod process;
 pub mod procinfo;
+#[cfg(any(windows, target_os = "linux"))]
+mod proxy;
 pub mod resolver;
 pub mod rules;
 pub mod sniff;

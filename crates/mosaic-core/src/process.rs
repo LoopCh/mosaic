@@ -65,6 +65,9 @@ impl EngineProcess {
     }
 
     pub async fn stop(mut self) {
+        if self.exited().is_some() {
+            return;
+        }
         // Let Unix engines shut down gracefully before escalating to SIGKILL.
         #[cfg(unix)]
         if let Some(pid) = self.pid {
@@ -97,6 +100,54 @@ impl EngineProcess {
         }
         Ok(())
     }
+}
+
+/// Only isolate a node when the engine names an offending outbound. A missing
+/// binary, an occupied port or a malformed global config must not evict nodes.
+pub async fn rejected_slot(kind: EngineKind, exe: &Path, config: &Path, cfg: &serde_json::Value) -> Option<usize> {
+    let mut cmd = Command::new(exe);
+    match kind {
+        EngineKind::Xray => cmd.args(["run", "-test", "-c"]),
+        EngineKind::Singbox => cmd.args(["check", "--disable-color", "-c"]),
+    };
+    cmd.arg(config).stdin(Stdio::null()).kill_on_drop(true);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await.ok()?.ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    slot_from_error(kind, &text, cfg)
+}
+
+fn slot_from_error(kind: EngineKind, text: &str, cfg: &serde_json::Value) -> Option<usize> {
+    match kind {
+        EngineKind::Xray => text.split_once("failed to build outbound config with tag out-")?.1
+            .split_whitespace().next()?.parse().ok(),
+        EngineKind::Singbox => {
+            let line = text.lines().find(|line| line.starts_with("FATAL["))?;
+            for (key, prefix) in [("outbounds", "outbound["), ("endpoints", "endpoint["), ("outbounds", "outbounds["), ("endpoints", "endpoints[")] {
+                if let Some((_, rest)) = line.split_once(prefix) {
+                    let index: usize = rest.split_once(']')?.0.parse().ok()?;
+                    return cfg[key][index]["tag"].as_str()?.strip_prefix("out-")?.parse().ok();
+                }
+            }
+            None
+        }
+    }
+}
+
+#[test]
+fn rejected_slot_uses_original_tags() {
+    let cfg = serde_json::json!({"endpoints":[{"tag":"out-3"}],"outbounds":[{"tag":"out-1"}]});
+    assert_eq!(slot_from_error(EngineKind::Singbox, "FATAL[0000] initialize endpoint[0]: bad key", &cfg), Some(3));
+    assert_eq!(slot_from_error(EngineKind::Singbox, "FATAL[0000] outbounds[0].tls: unknown", &cfg), Some(1));
+    assert_eq!(slot_from_error(EngineKind::Xray, "infra/conf: failed to build outbound config with tag out-12 > bad", &cfg), Some(12));
+    assert_eq!(slot_from_error(EngineKind::Xray, "address already in use", &cfg), None);
 }
 
 fn pump<R: AsyncRead + Unpin + Send + 'static>(r: R, tag: String, logs: Arc<LogBuf>) {

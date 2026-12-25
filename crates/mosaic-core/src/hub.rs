@@ -156,13 +156,22 @@ impl Routing {
         }
     }
 
-    fn stun_guard(&self, decided: (Decision, String), host: &str, port: u16, process: Option<&str>, payload: &[u8]) -> (Decision, String) {
-        let local = match host.parse::<IpAddr>() {
+    fn local_stun_target(host: &str) -> bool {
+        match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
             Ok(IpAddr::V4(v4)) => v4.is_private() || v4.is_loopback() || v4.is_link_local() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64),
             Ok(IpAddr::V6(v6)) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
             Err(_) => host.ends_with(".local"),
-        };
-        if local || !matches!(decided.0, Decision::Direct) || !crate::sniff::is_stun(payload) {
+        }
+    }
+
+    /// Once a direct UDP socket is open we cannot change its peer mid-flow.
+    /// Drop later STUN on public flows instead of exposing the physical IP.
+    pub(crate) fn block_late_stun(&self, host: &str, payload: &[u8]) -> bool {
+        self.webrtc_guard && crate::sniff::is_stun(payload) && !Self::local_stun_target(host)
+    }
+
+    fn stun_guard(&self, decided: (Decision, String), host: &str, port: u16, process: Option<&str>, payload: &[u8]) -> (Decision, String) {
+        if Self::local_stun_target(host) || !matches!(decided.0, Decision::Direct) || !crate::sniff::is_stun(payload) {
             return decided;
         }
         // A STUN request (WebRTC asking "what is my address?", or a call checking a path)
@@ -1108,6 +1117,19 @@ mod tests {
         assert_eq!(u32::from_be_bytes([0, h[6], h[7], h[8]]) as usize, h.len() - 9);
         assert!(h.windows(14).any(|w| w == b"www.google.com"));
         assert!(!client_hello("1.2.3.4", [7; 32]).windows(7).any(|w| w == b"1.2.3.4"));
+    }
+
+    #[test]
+    fn mixed_udp_flow_protects_later_stun() {
+        let mut r = Routing::basic(vec![], "direct");
+        r.webrtc_guard = true;
+        let mut stun = [0; 20];
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        assert!(!r.block_late_stun("203.0.113.1", b"data"));
+        assert!(r.block_late_stun("203.0.113.1", &stun));
+        assert!(!r.block_late_stun("192.168.0.1", &stun));
+        r.webrtc_guard = false;
+        assert!(!r.block_late_stun("203.0.113.1", &stun));
     }
 
     #[test]

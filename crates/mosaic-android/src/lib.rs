@@ -135,12 +135,26 @@ pub extern "system" fn Java_io_github_loopch_mosaic_Native_invoke(mut env: JNIEn
     out(&mut env, reply.to_string())
 }
 
+/// Wake pending DNS without waiting behind the service's serialized start command.
+#[no_mangle]
+pub extern "system" fn Java_io_github_loopch_mosaic_Native_cancelDns(_env: JNIEnv, _class: JClass) {
+    if let Some(core) = CORE.get() {
+        core.ctl.cancel_pending_dns();
+    }
+}
+
 /// `startVpn(fd)`: connect in VPN mode on the interface VpnService established.
 /// Mosaic takes ownership of `fd`. Returns "" or an error message.
 #[no_mangle]
 pub extern "system" fn Java_io_github_loopch_mosaic_Native_startVpn(mut env: JNIEnv, _class: JClass, fd: jint) -> jstring {
     let res = match CORE.get() {
-        None => Err("Mosaic core is not initialised".to_string()),
+        None => {
+            // SAFETY: VpnService transferred ownership via detachFd().
+            if fd >= 0 {
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            Err("Mosaic core is not initialised".to_string())
+        }
         Some(core) => core.rt.block_on(async {
             core.ctl.disconnect().await;
             core.ctl.set_tun_fd(Some(fd));

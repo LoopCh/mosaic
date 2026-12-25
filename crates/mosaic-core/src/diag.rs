@@ -67,8 +67,25 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
+/// URLs in historical errors can belong to profiles no longer in state.
+pub(crate) fn strip_links(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for part in text.split_inclusive(char::is_whitespace) {
+        if part.contains("://") {
+            out.push_str("<link>");
+            out.push_str(&part[part.trim_end().len()..]);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 pub fn redact(text: &str, secrets: &[(String, String)]) -> String {
-    let mut out = text.to_string();
+    let mut out = strip_links(text);
     for (s, p) in secrets {
         if out.contains(s.as_str()) {
             out = out.replace(s.as_str(), p);

@@ -13,7 +13,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn which(name: &str) -> Option<PathBuf> {
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .chain(["/usr/sbin", "/sbin", "/usr/bin", "/bin"].iter().map(PathBuf::from))
@@ -23,51 +23,15 @@ fn which(name: &str) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- system proxy
 
-const IGNORE: &str = "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '*.local']";
-
-/// GNOME (and desktops using its settings: Cinnamon, Budgie, Pantheon…) and KDE Plasma.
-/// Ok(true) if at least one desktop accepted the setting.
-pub fn set_system_proxy(port: u16) -> Result<bool, String> {
-    let p = port.to_string();
-    let mut ok = false;
-    if which("gsettings").is_some() {
-        let g = |args: &[&str]| run("gsettings", args);
-        let mut res = g(&["set", "org.gnome.system.proxy", "mode", "manual"]);
-        for scheme in ["http", "https", "socks"] {
-            let schema = format!("org.gnome.system.proxy.{scheme}");
-            res = res.and(g(&["set", &schema, "host", "127.0.0.1"])).and(g(&["set", &schema, "port", &p]));
-        }
-        res = res.and(g(&["set", "org.gnome.system.proxy", "ignore-hosts", IGNORE]));
-        ok |= res.is_ok();
-    }
-    for kw in ["kwriteconfig6", "kwriteconfig5"] {
-        if which(kw).is_none() {
-            continue;
-        }
-        let k = |key: &str, val: &str| run(kw, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, val]);
-        let url = format!("http://127.0.0.1 {port}");
-        let socks = format!("socks://127.0.0.1 {port}");
-        let res = k("ProxyType", "1")
-            .and(k("httpProxy", &url))
-            .and(k("httpsProxy", &url))
-            .and(k("socksProxy", &socks))
-            .and(k("NoProxyFor", "localhost,127.0.0.1,::1,.local"));
-        if res.is_ok() {
-            kde_notify();
-            ok = true;
-        }
-        break;
-    }
-    Ok(ok)
-}
+pub(crate) const IGNORE: &str = "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '*.local']";
 
 pub fn unset_system_proxy() -> Result<(), String> {
     if which("gsettings").is_some() {
-        let _ = run("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+        run("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"])?;
     }
     for kw in ["kwriteconfig6", "kwriteconfig5"] {
         if which(kw).is_some() {
-            let _ = run(kw, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+            run(kw, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"])?;
             kde_notify();
             break;
         }
@@ -76,7 +40,7 @@ pub fn unset_system_proxy() -> Result<(), String> {
 }
 
 /// Tell running KDE apps that the proxy settings changed.
-fn kde_notify() {
+pub(crate) fn kde_notify() {
     let _ = Command::new("dbus-send")
         .args(["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"])
         .output();

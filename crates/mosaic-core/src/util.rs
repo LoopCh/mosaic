@@ -138,6 +138,7 @@ impl LogBuf {
     }
 
     fn record(&self, level: &'static str, source: String, msg: String) {
+        let msg = if msg.contains("://") { crate::diag::strip_links(&msg) } else { msg };
         let ts = now_ms();
         if self.echo.load(Ordering::Relaxed) {
             eprintln!("[{source}] {msg}");

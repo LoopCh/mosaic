@@ -88,6 +88,7 @@ class MosaicVpnService : VpnService() {
         val result = intent?.let { requests.remove(it.getLongExtra(EXTRA_REQUEST, 0)) }
         when (intent?.action) {
             ACTION_STOP -> {
+                Native.cancelDns()
                 commands.execute {
                     setRunning(false)
                     val reply = Native.invoke("disconnect", "{}")
@@ -171,6 +172,17 @@ class MosaicVpnService : VpnService() {
                 try {
                     val reply = org.json.JSONObject(Native.invoke("alerts", "{}"))
                     val a = reply.optJSONObject("ok")
+                    if (a != null && !a.optBoolean("connected")) {
+                        commands.execute {
+                            // A replacement session may have started while this was queued.
+                            if (running && runCatching {
+                                    org.json.JSONObject(Native.invoke("alerts", "{}"))
+                                        .getJSONObject("ok").getBoolean("connected")
+                                }.getOrNull() == false) {
+                                shutdown()
+                            }
+                        }
+                    }
                     if (a != null && a.optBoolean("connected")) {
                         val down = a.optJSONArray("down")
                         val names = (0 until (down?.length() ?: 0)).map { down!!.optString(it) }
@@ -205,6 +217,7 @@ class MosaicVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        Native.cancelDns()
         // Another VPN app took over, or the user turned Mosaic off in system settings.
         commands.execute { shutdown() }
     }

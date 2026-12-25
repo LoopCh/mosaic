@@ -23,6 +23,7 @@ object Native {
 
     /** Connect in VPN mode on [fd] (ownership passes to the core). Returns "" or an error message. */
     @JvmStatic external fun startVpn(fd: Int): String
+    @JvmStatic external fun cancelDns()
 
     private val uidNames = ConcurrentHashMap<Int, String>()
 

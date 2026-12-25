@@ -2,6 +2,21 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.11 — Subscription privacy and connection reliability
+
+- Keep subscription URLs and rejected share links out of network errors, new logs and diagnostics.
+  Review older raw log files before sharing them.
+- Keep identical nodes from different sources independent. A partially parsed update retains
+  the previous nodes and shows a warning until a complete refresh succeeds.
+- Isolate invalid profiles when Xray or sing-box identifies the rejected outbound. Detect engine
+  exits, block missing routes and validate the specific engine during updates.
+- Resolve node names concurrently on Android and Linux TUN, allow cancellation during DNS,
+  and prepare temporary latency tests the same way. Refresh Android VPN status after failures.
+- Restore previous Windows, GNOME and KDE proxy settings on disconnect. Handle IPv6 server
+  routes on dual-stack desktops and protect subsequent STUN packets on direct UDP flows.
+- Linux TUN: fix first launch with empty route tables and clear stale server routes on hold.
+  **AppImage users:** [install the matching protocol 5 helper](docs/BUILDING.md#tun-permissions).
+
 ## 0.13.10 — Xray connection fix
 
 - Fix startup on Android, Windows and Linux with Xray 26.12.22. Mosaic now writes flat outbound

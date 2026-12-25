@@ -206,6 +206,9 @@ impl Session {
         match target {
             Target::Block => {}
             Target::Direct(resolver) => {
+                if current(&self.shared).block_late_stun(&host, payload) {
+                    return;
+                }
                 let addr = match addr {
                     Some(a) => a,
                     None => {
@@ -368,6 +371,9 @@ where
                             Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => return Ok(()),
                             Ok(Err(e)) => return Err(e),
                         };
+                        if routing.block_late_stun(host, &buf[..n]) {
+                            continue;
+                        }
                         sock.send(&buf[..n]).await?;
                         stats.add(conn, n as u64, true);
                     }

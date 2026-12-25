@@ -61,26 +61,17 @@ pub fn parse_text(text: &str) -> ImportResult {
             }
         }
     };
-    for line in body.lines() {
+    for (index, line) in body.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
         match parse_link(line) {
             Ok(n) => res.nodes.push(n),
-            Err(e) => res.errors.push(format!("{}: {e}", shorten(line))),
+            Err(_) => res.errors.push(format!("Line {}: invalid or unsupported share link", index + 1)),
         }
     }
     res
-}
-
-fn shorten(s: &str) -> String {
-    let cut: String = s.chars().take(48).collect();
-    if cut.len() < s.len() {
-        format!("{cut}…")
-    } else {
-        cut
-    }
 }
 
 pub fn parse_link(link: &str) -> Result<Node, String> {

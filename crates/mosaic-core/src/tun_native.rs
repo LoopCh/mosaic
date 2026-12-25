@@ -528,15 +528,16 @@ mod win {
     }
 
     /// (gateway, interface index) of the best physical IPv4 default route.
-    fn physical_default_route() -> Result<(String, u32), String> {
+    fn physical_default_route(v6: bool) -> Result<(String, u32), String> {
+        let route = if v6 { "IPv6 -DestinationPrefix ::/0" } else { "IPv4 -DestinationPrefix 0.0.0.0/0" };
         let script = format!(
-            "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | \
+            "Get-NetRoute -AddressFamily {route} -ErrorAction SilentlyContinue | \
              Where-Object {{ $_.InterfaceAlias -ne '{TUN_NAME}' -and $_.NextHop -ne '0.0.0.0' }} | \
              Sort-Object RouteMetric | Select-Object -First 1 | \
              ForEach-Object {{ \"$($_.NextHop) $($_.ifIndex)\" }}"
         );
         let out = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script])?;
-        let line = out.lines().map(str::trim).find(|l| !l.is_empty()).ok_or("no IPv4 default route found")?;
+        let line = out.lines().map(str::trim).find(|l| !l.is_empty()).ok_or("no physical default route found")?;
         let (gw, idx) = line.split_once(' ').ok_or_else(|| format!("unexpected route output: {line}"))?;
         let idx: u32 = idx.trim().parse().map_err(|_| format!("unexpected route output: {line}"))?;
         Ok((gw.to_string(), idx))
@@ -552,7 +553,7 @@ mod win {
 
     pub async fn start(p: NativeParams) -> Result<Running, String> {
         let logs = p.logs.clone();
-        let (gw, phys_idx) = physical_default_route()?;
+        let (gw, phys_idx) = physical_default_route(false)?;
         logs.push(format!("[tun] physical gateway {gw} (interface {phys_idx})"));
 
         // Resolve node servers with real DNS before the routes change.
@@ -608,12 +609,17 @@ mod win {
             r.logs.push(format!("[tun] interface metric: {e}"));
         }
         netsh(&["interface", "ipv4", "set", "dnsservers", &name, "source=static", &format!("address={TUN_PEER}"), "register=none", "validate=no"])?;
-        let idx = phys_idx.to_string();
+        let v6 = if bypass_ips.iter().any(IpAddr::is_ipv6) { physical_default_route(true).ok() } else { None };
         for ip in bypass_ips {
-            let IpAddr::V4(v4) = ip else { continue };
-            let prefix = format!("{v4}/32");
-            match netsh(&["interface", "ipv4", "add", "route", &prefix, &idx, gw, "metric=1", "store=active"]) {
-                Ok(_) => r.bypass.push((prefix, phys_idx)),
+            let (family, prefix, index, gateway) = match ip {
+                IpAddr::V4(_) => ("ipv4", format!("{ip}/32"), phys_idx, gw),
+                IpAddr::V6(_) => match &v6 {
+                    Some((g, i)) => ("ipv6", format!("{ip}/128"), *i, g.as_str()),
+                    None => continue,
+                },
+            };
+            match netsh(&["interface", family, "add", "route", &prefix, &index.to_string(), gateway, "metric=1", "store=active"]) {
+                Ok(_) => r.bypass.push((prefix, index)),
                 Err(e) => r.logs.push(format!("[tun] bypass route {prefix}: {e}")),
             }
         }
@@ -647,7 +653,8 @@ mod win {
             crate::net::set_bypass_interface(0);
             let _ = self.session.shutdown();
             for (prefix, idx) in &self.bypass {
-                let _ = netsh(&["interface", "ipv4", "delete", "route", prefix, &idx.to_string()]);
+                let family = if prefix.contains(':') { "ipv6" } else { "ipv4" };
+                let _ = netsh(&["interface", family, "delete", "route", prefix, &idx.to_string()]);
             }
             // Routes on the TUN interface disappear with the adapter.
             self.logs.push("[tun] native TUN stopped");
@@ -709,7 +716,7 @@ mod linux_side {
     pub async fn start(p: &NativeParams) -> Result<(i32, Helper), String> {
         let exe = p.helper.clone().ok_or("TUN helper missing")?;
         let (phys, gw) = linux_tun::physical_default_route().ok_or("no IPv4 default route (is the network connected?)")?;
-        let bypass: Vec<String> = p.server_ips.iter().filter(|ip| ip.is_ipv4()).map(|ip| ip.to_string()).collect();
+        let bypass: Vec<String> = p.server_ips.iter().map(|ip| ip.to_string()).collect();
         let dns: Vec<String> = linux_tun::resolv_nameservers().iter().map(|ip| ip.to_string()).filter(|ip| !bypass.contains(ip)).collect();
         let join = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(",") };
         p.logs.push(format!(

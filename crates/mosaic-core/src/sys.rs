@@ -3,13 +3,9 @@
 /// Returns Ok(true) if the system proxy was set, Ok(false) if this OS is not
 /// supported yet (the hub still listens and can be configured manually).
 pub fn set_system_proxy(port: u16) -> Result<bool, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        win::set(port).map(|_| true)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux::set_system_proxy(port)
+        crate::proxy::enable(port)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -18,7 +14,19 @@ pub fn set_system_proxy(port: u16) -> Result<bool, String> {
     }
 }
 
+pub fn proxy_pending() -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    { crate::proxy::pending() }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { false }
+}
+
 pub fn unset_system_proxy() -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    if proxy_pending() {
+        return crate::proxy::restore();
+    }
+    // Legacy dirty marker, from versions before proxy snapshots.
     #[cfg(windows)]
     {
         win::unset()
@@ -110,7 +118,7 @@ pub(crate) fn powershell() -> std::process::Command {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -205,14 +213,14 @@ mod win {
         }
         let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
         if name == "powershell" {
-            dir.join(Path::new(r"WindowsPowerShell1.0\powershell.exe"))
+            dir.join(Path::new(r"WindowsPowerShell\v1.0\powershell.exe"))
         } else {
             dir.join(format!("{name}.exe"))
         }
     }
 
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    const BYPASS: &str = "localhost;127.*;10.*;192.168.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;<local>";
+    pub(crate) const BYPASS: &str = "localhost;127.*;10.*;192.168.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;<local>";
     const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
     const INTERNET_OPTION_REFRESH: u32 = 37;
 
@@ -296,20 +304,11 @@ mod win {
         }
     }
 
-    fn refresh() {
+    pub(crate) fn refresh() {
         unsafe {
             InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
             InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
         }
-    }
-
-    pub fn set(port: u16) -> Result<(), String> {
-        let server = format!("127.0.0.1:{port}");
-        reg(&["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &server, "/f"])?;
-        reg(&["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", BYPASS, "/f"])?;
-        reg(&["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-        refresh();
-        Ok(())
     }
 
     pub fn unset() -> Result<(), String> {

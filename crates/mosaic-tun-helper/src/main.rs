@@ -283,15 +283,49 @@ mod imp {
             && Path::new("/sys/class/net").join(name).exists()
     }
 
-    fn set_bypass(ip: &Ip, phys: &str, gw: &str, bypass: &[Ipv4Addr]) -> Result<(), String> {
+    fn flush_bypass_table(ip: &Ip, family: &str, table: &str) -> Result<(), String> {
+        // iproute2 fails to flush a table that has never been created. Check
+        // all tables first, so a first launch works without hiding other errors.
+        let routes = ip.read(&[family, "-N", "route", "show", "table", "all", "proto", BYPASS_PROTO])?;
+        if routes.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let id = fields.windows(2).find(|p| p[0] == "table").map_or("254", |p| p[1]);
+            id == table
+        }) {
+            ip.run(&[family, "route", "flush", "table", table, "proto", BYPASS_PROTO])?;
+        }
+        Ok(())
+    }
+
+    fn clear_bypass(ip: &Ip) -> Result<(), String> {
+        let flush = |family| flush_bypass_table(ip, family, "254");
+        flush("-4").and(flush("-6"))
+    }
+
+    fn set_bypass(ip: &Ip, phys: &str, gw: &str, bypass: &[IpAddr]) -> Result<(), String> {
+        clear_bypass(ip)?;
+        let v6 = if bypass.iter().any(IpAddr::is_ipv6) {
+            v6_default(&ip.read(&["-6", "route", "show", "default"])?, phys)
+                .filter(|(_, dev)| valid_interface(dev))
+        } else { None };
         for address in bypass {
-            let dst = format!("{address}/32");
-            let mut args = vec!["-4", "route", "replace", &dst];
+            let (family, bits, gw, phys) = match address {
+                IpAddr::V4(_) => ("-4", 32, gw, phys),
+                IpAddr::V6(_) => match &v6 {
+                    Some((g, d)) => ("-6", 128, g.as_str(), d.as_str()),
+                    None => continue,
+                },
+            };
+            let dst = format!("{address}/{bits}");
+            let mut args = vec![family, "route", "replace", &dst];
             if gw != "-" {
                 args.extend(["via", gw]);
             }
             args.extend(["dev", phys, "proto", BYPASS_PROTO, "metric", BYPASS_METRIC]);
-            ip.run(&args)?;
+            if let Err(e) = ip.run(&args) {
+                let _ = clear_bypass(ip);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -373,7 +407,7 @@ mod imp {
                 }
             }
         }
-        ip.run(&[family, "route", "flush", "table", EXEMPT_TABLE, "proto", BYPASS_PROTO])
+        flush_bypass_table(ip, family, EXEMPT_TABLE)
     }
 
     /// Undo `install_exempt` — whatever priority its rules received.
@@ -407,9 +441,12 @@ mod imp {
                     _ => Ok("no IPv6 internet".into()),
                 }
             });
-            if let Err(e) = v6 {
-                let _ = remove_exempt_family(ip, "-6");
-                report.push(e);
+            match v6 {
+                Ok(summary) => report.push(summary),
+                Err(e) => {
+                    let _ = remove_exempt_family(ip, "-6");
+                    report.push(e);
+                }
             }
         }
         Ok(report.join(" · "))
@@ -522,18 +559,18 @@ mod imp {
         }
     }
 
-    /// Arguments: run-v3 <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> <ks|-> <ts|->
+    /// Arguments: run-v4 <physical-if> <gateway or -> <bypass ips, comma> <dns ips, comma> <ipv6 0|1> <ks|-> <ts|->
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().map(String::as_str) == Some("--protocol") {
-            println!("4");
+            println!("5");
             return;
         }
         let result = match args.first().map(String::as_str) {
             Some("clean-v2") if args.len() == 1 => clean(),
-            Some("bypass-v2") if args.len() == 4 => prepare_bypass(&args[1], &args[2], &args[3]),
+            Some("bypass-v3") if args.len() == 4 => prepare_bypass(&args[1], &args[2], &args[3]),
             Some("guard-v3") if args.len() == 3 => refresh_held_guard(&args[1], &args[2]),
-            Some("run-v3") => helper(&args[1..]),
+            Some("run-v4") => helper(&args[1..]),
             _ => Err("mosaic-tun-helper is started by Mosaic".into()),
         };
         if let Err(e) = result {
@@ -551,7 +588,9 @@ mod imp {
     fn refresh_held_guard(phys: &str, gw: &str) -> Result<(), String> {
         check_owner()?;
         let (phys, _) = physical_route(phys, gw)?;
-        install_guard(&ip_command()?, phys)
+        let ip = ip_command()?;
+        install_guard(&ip, phys)?;
+        clear_bypass(&ip)
     }
 
     /// Lift the kill switch: remove the interface a crashed or held run left behind.
@@ -563,7 +602,7 @@ mod imp {
         }
         remove_guard(&ip)?;
         remove_exempt(&ip)?;
-        ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
+        clear_bypass(&ip)?;
         say("clean");
         Ok(())
     }
@@ -575,11 +614,11 @@ mod imp {
 
     fn helper(args: &[String]) -> Result<(), String> {
         if args.len() != 7 {
-            return Err("usage: run-v3 <if> <gw|-> <bypass> <dns> <ipv6> <ks|-> <ts|->".into());
+            return Err("usage: run-v4 <if> <gw|-> <bypass> <dns> <ipv6> <ks|-> <ts|->".into());
         }
         let uid = unsafe { libc::getuid() };
         let (phys, gw) = physical_route(&args[0], &args[1])?;
-        let bypass = split_list::<Ipv4Addr>(&args[2])?;
+        let bypass = split_list::<IpAddr>(&args[2])?;
         let dns_routes = split_list::<IpAddr>(&args[3])?;
         let ipv6 = args[4] == "1";
         let kill_switch = args[5] == "ks";
@@ -696,9 +735,9 @@ mod imp {
         if keep {
             // The interface and its routes stay: all traffic goes into a tunnel nobody reads —
             // Tailscale's UDP included, like any other.
-            return remove_exempt(&ip).and(res);
+            return remove_exempt(&ip).and(clear_bypass(&ip)).and(res);
         }
-        ip.run(&["-4", "route", "flush", "proto", BYPASS_PROTO])?;
+        clear_bypass(&ip)?;
         ip.run(&["link", "del", TUN_NAME])?;
         remove_guard(&ip)?;
         remove_exempt(&ip)?;

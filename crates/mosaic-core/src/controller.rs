@@ -299,6 +299,7 @@ pub struct Controller {
     app_update: std::sync::Mutex<Option<AppUpdate>>,
     /// Android: the VPN interface handed over by VpnService for the next TUN connect.
     tun_fd: std::sync::Mutex<Option<i32>>,
+    cancel_dns: tokio::sync::Notify,
     progress: std::sync::Mutex<Progress>,
     health: std::sync::Mutex<Health>,
     /// Nodes used by rules (not the active one): their health while connected.
@@ -534,9 +535,21 @@ fn fix_selection(st: &mut State) {
     }
 }
 
+// Preserve existing IDs used by rules. Only a second owner needs a distinct ID.
+fn source_id(st: &State, n: &Node, source: Option<&str>) -> String {
+    let alternate = crate::util::node_id(&format!("{}|{}", n.id, source.unwrap_or_default()));
+    if st.nodes.iter().any(|e| (e.id == n.id && e.source.as_deref() != source)
+        || (e.id == alternate && e.source.as_deref() == source)) {
+        alternate
+    } else {
+        n.id.clone()
+    }
+}
+
 fn merge_nodes(st: &mut State, nodes: Vec<Node>, source: Option<&str>) -> (usize, usize) {
     let (mut added, mut updated) = (0, 0);
     for mut n in nodes {
+        n.id = source_id(st, &n, source);
         n.source = source.map(|s| s.to_string());
         if let Some(existing) = st.nodes.iter_mut().find(|e| e.id == n.id) {
             n.engine = existing.engine;
@@ -553,7 +566,7 @@ fn merge_nodes(st: &mut State, nodes: Vec<Node>, source: Option<&str>) -> (usize
 
 fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or(rest).to_string()
+    rest.split(['/', '?', '#']).next().unwrap_or(rest).rsplit('@').next().unwrap_or("").to_string()
 }
 
 /// A downloaded subscription: body plus what the provider says about it.
@@ -573,7 +586,7 @@ async fn fetch(url: String, ua: String) -> Result<Fetched, String> {
             .map_err(|e| match e {
                 // Subscription URLs can contain access tokens. Keep them out of HTTP errors.
                 ureq::Error::Status(code, _) => format!("HTTP {code}"),
-                other => other.to_string(),
+                ureq::Error::Transport(t) => format!("Network error: {}", t.kind()),
             })?;
         let userinfo = resp.header("subscription-userinfo").map(String::from);
         let title = crate::formats::subscription_title(resp.header("profile-title"), resp.header("content-disposition"));
@@ -596,6 +609,11 @@ impl Controller {
         let kill_armed = crate::linux_tun::guard_routes().any()
             || (dir.join(KILL_FLAG).exists() && std::path::Path::new("/sys/class/net/Mosaic").exists());
         let mut state = store::load_state(&dir);
+        for sub in &mut state.subscriptions {
+            if let Some(error) = &mut sub.last_error {
+                *error = crate::diag::strip_links(error);
+            }
+        }
         let test_url = normalize_test_url(&state.settings.test_url).unwrap_or(DEFAULT_TEST_URL);
         let repaired_test_url = test_url != state.settings.test_url;
         if repaired_test_url {
@@ -628,13 +646,15 @@ impl Controller {
         if disabled_legacy_lan {
             logs.warn("[hub] LAN access disabled: configure a proxy password to enable it again");
         }
-        let reset_proxy = state.proxy_dirty;
+        let reset_proxy = state.proxy_dirty || sys::proxy_pending();
         if reset_proxy {
             match sys::unset_system_proxy() {
-                Ok(()) => logs.push("[hub] system proxy reset after an unclean shutdown"),
+                Ok(()) => {
+                    state.proxy_dirty = false;
+                    logs.push("[hub] system proxy restored after an unclean shutdown");
+                }
                 Err(e) => logs.push(format!("[hub] could not reset the system proxy: {e}")),
             }
-            state.proxy_dirty = false;
         }
         if repaired_test_url || reset_proxy {
             if let Err(e) = store::save_state(&dir, &state) {
@@ -686,6 +706,7 @@ impl Controller {
             check_kick: AtomicBool::new(false),
             app_update: std::sync::Mutex::new(None),
             tun_fd: std::sync::Mutex::new(None),
+            cancel_dns: tokio::sync::Notify::new(),
             progress: std::sync::Mutex::new(Progress::default()),
             health: std::sync::Mutex::new(Health { state: "unknown", ..Default::default() }),
             route_health: std::sync::Mutex::new(HashMap::new()),
@@ -712,25 +733,36 @@ impl Controller {
     /// are resolved by Mosaic and handed to the engines as IP addresses
     /// (with the original name kept for TLS SNI and HTTP Host).
     async fn pin_servers(&self, nodes: Vec<Node>, dns: &str) -> Vec<Node> {
-        let resolver = Resolver::udp_from_setting(dns);
-        let mut out = Vec::with_capacity(nodes.len());
-        for n in nodes {
-            if n.server.parse::<std::net::IpAddr>().is_ok() {
-                out.push(n);
-                continue;
+        let resolver = Arc::new(Resolver::udp_from_setting(dns));
+        let mut names = HashSet::new();
+        let mut pending = nodes.iter().filter(|n| n.server.parse::<std::net::IpAddr>().is_err())
+            .map(|n| n.server.to_ascii_lowercase()).filter(|name| names.insert(name.clone()));
+        let mut tasks = JoinSet::new();
+        let mut resolved = HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+        loop {
+            while tasks.len() < 12 {
+                let Some(host) = pending.next() else { break };
+                let resolver = resolver.clone();
+                tasks.spawn(async move {
+                    let ips = resolver.resolve(&host).await.unwrap_or_default();
+                    (host, ips)
+                });
             }
-            match resolver.resolve(&n.server).await {
-                Ok(ips) if !ips.is_empty() => {
-                    let ip = ips.iter().find(|i| i.is_ipv4()).unwrap_or(&ips[0]).to_string();
-                    out.push(pin_node(n, ip));
+            match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                Ok(Some(Ok((name, ips)))) => {
+                    if let Some(ip) = ips.iter().find(|i| i.is_ipv4()).or_else(|| ips.first()) {
+                        resolved.insert(name, ip.to_string());
+                    }
                 }
-                Ok(_) | Err(_) => {
-                    self.logs.push(format!("[hub] cannot resolve {} — the engine will try itself", n.server));
-                    out.push(n);
-                }
+                Ok(Some(Err(_))) => continue,
+                _ => break,
             }
         }
-        out
+        nodes.into_iter().map(|n| match resolved.get(&n.server.to_ascii_lowercase()) {
+            Some(ip) => pin_node(n, ip.clone()),
+            None => n,
+        }).collect()
     }
 
     pub async fn settings(&self) -> Settings {
@@ -1134,7 +1166,7 @@ impl Controller {
         };
         let res = links::parse_text(&fetched.body);
         if res.nodes.is_empty() {
-            let why = res.errors.first().cloned().unwrap_or_else(|| "empty response".into());
+            let why = if res.errors.is_empty() { "empty response" } else { "invalid or unsupported configuration" }.to_owned();
             subscription.last_error = Some(why.clone());
             self.commit_state(&mut g, state)?;
             return Err(format!("No supported nodes in the subscription ({why})"));
@@ -1150,8 +1182,14 @@ impl Controller {
         if let Some(title) = fetched.title {
             subscription.name = title;
         }
-        let ids: HashSet<&str> = res.nodes.iter().map(|n| n.id.as_str()).collect();
-        state.nodes.retain(|n| n.source.as_deref() != Some(url) || ids.contains(n.id.as_str()));
+        if res.errors.is_empty() {
+            let ids: HashSet<String> = res.nodes.iter().map(|n| source_id(&state, n, Some(url))).collect();
+            state.nodes.retain(|n| n.source.as_deref() != Some(url) || ids.contains(&n.id));
+        } else {
+            let warning = format!("Partial update: {} import errors; previous nodes retained", res.errors.len());
+            self.logs.warn(format!("[subs] {warning}"));
+            subscription.last_error = Some(warning);
+        }
         let (added, updated) = merge_nodes(&mut state, res.nodes, Some(url));
         self.commit_node_changes(&mut g, state)?;
         Ok(ImportSummary { added, updated, errors: res.errors })
@@ -1457,12 +1495,12 @@ impl Controller {
         if nodes.is_empty() {
             return Ok(());
         }
-        let (procs, ups) = self.start_engines(&nodes).await?;
+        let (procs, ups) = self.start_engines(&nodes, &mut HashMap::new()).await?;
         for p in procs {
             p.stop().await;
         }
-        if ups.is_empty() {
-            Err(format!("{} did not start with your nodes", kind.label()))
+        if ups.len() != nodes.len() {
+            Err(format!("{} started only {} of {} nodes", kind.label(), ups.len(), nodes.len()))
         } else {
             Ok(())
         }
@@ -1503,7 +1541,10 @@ impl Controller {
                 return Err(format!("could not replace files: {e}"));
             }
         };
-        let check = if was_connected { self.connect().await } else { self.validate_engine(kind).await };
+        let mut check = self.validate_engine(kind).await;
+        if check.is_ok() && was_connected {
+            check = self.connect().await;
+        }
         if let Err(e) = check {
             self.logs.push(format!("[update] {} {tag} failed ({e}) — restoring the previous version", kind.label()));
             swap.rollback().map_err(|undo| format!("{e}; rollback failed: {undo}. Backup: {}", backup.display()))?;
@@ -1693,7 +1734,8 @@ impl Controller {
     /// What a status line outside the app (the Android notification) needs: is the active node
     /// down, and which nodes the rules use do not answer. Cheap — no snapshot.
     pub async fn alerts(&self) -> serde_json::Value {
-        let g = self.inner.lock().await;
+        let mut g = self.inner.lock().await;
+        self.check_session(&mut g).await;
         let connected = g.session.is_some();
         let main = g.state.selected.as_ref().and_then(|id| g.state.nodes.iter().find(|n| &n.id == id)).map(|n| n.name.clone());
         let main_down = connected && self.health.lock().unwrap().state == "degraded";
@@ -1942,31 +1984,47 @@ impl Controller {
 
     // ------------------------------------------------------------ session
 
-    async fn spawn_engine(&self, kind: EngineKind, slots: &[Slot]) -> Result<EngineProcess, String> {
+    async fn spawn_engine(&self, kind: EngineKind, slots: &mut Vec<Slot>, failures: &mut HashMap<String, String>) -> Result<EngineProcess, String> {
         let exe = engines::find(kind).ok_or_else(|| {
             format!("{} not found: put {} into the engines folder ({})", kind.label(), kind.exe_name(), if cfg!(windows) { "scripts\\get-engines.ps1" } else { "scripts/get-engines-linux.sh" })
         })?;
-        let cfg = engines::compile(kind, slots)?;
-        let path = self.write_config(kind.slug(), &cfg)?;
-        let mut p = EngineProcess::spawn(kind, &exe, &path, self.logs.clone()).await?;
-        let ports: Vec<u16> = slots.iter().map(|(_, port)| *port).collect();
-        if let Err(e) = p.wait_ports(&ports, Duration::from_secs(8)).await {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let msg = self.engine_error(e, kind.label());
-            p.stop().await;
-            return Err(msg);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!("{}-{}-{}", kind.slug(), std::process::id(), NEXT.fetch_add(1, Relaxed));
+        let started = Instant::now();
+        loop {
+            let cfg = engines::compile(kind, slots)?;
+            let path = self.write_config(&name, &cfg)?;
+            let result = async {
+                let mut p = EngineProcess::spawn(kind, &exe, &path, self.logs.clone()).await?;
+                let ports: Vec<u16> = slots.iter().map(|(_, port)| *port).collect();
+                if let Err(e) = p.wait_ports(&ports, Duration::from_secs(8)).await {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let msg = self.engine_error(e, kind.label());
+                    p.stop().await;
+                    return Err(msg);
+                }
+                Ok(p)
+            }.await;
+            let rejected = if result.is_err() && slots.len() > 1 && started.elapsed() < Duration::from_secs(10) {
+                process::rejected_slot(kind, &exe, &path, &cfg).await.filter(|&i| i < slots.len())
+            } else { None };
+            let _ = std::fs::remove_file(path);
+            let Some(index) = rejected else { return result };
+            let (node, _) = slots.remove(index);
+            failures.insert(node.id, format!("{} rejected this profile; check its protocol and credentials", kind.label()));
+            self.logs.warn(format!("[hub] {} rejected '{}'; retrying the other nodes", kind.label(), node.name));
         }
-        Ok(p)
     }
 
     /// Start one process per engine with one SOCKS inbound per node.
-    async fn start_engines(&self, nodes: &[Node]) -> Result<(Vec<EngineProcess>, HashMap<String, Upstream>), String> {
+    async fn start_engines(&self, nodes: &[Node], failures: &mut HashMap<String, String>) -> Result<(Vec<EngineProcess>, HashMap<String, Upstream>), String> {
         let mut plan: Vec<(Node, EngineKind)> = Vec::new();
         let mut first_error = None;
         for n in nodes {
             match n.effective_engine() {
                 Ok(EngineKind::Xray) => {
                     if let Some(reason) = engines::xray::incompatibility(n) {
+                        failures.insert(n.id.clone(), reason.into());
                         let error = format!("'{}' skipped: {reason}", n.name);
                         self.logs.warn(format!("[hub] {error}"));
                         first_error.get_or_insert(error);
@@ -1975,7 +2033,10 @@ impl Controller {
                     plan.push((n.clone(), EngineKind::Xray));
                 }
                 Ok(k) => plan.push((n.clone(), k)),
-                Err(e) => self.logs.push(format!("[hub] '{}' skipped: {e}", n.name)),
+                Err(e) => {
+                    self.logs.push(format!("[hub] '{}' skipped: {e}", n.name));
+                    failures.insert(n.id.clone(), e);
+                }
             }
         }
         if plan.is_empty() {
@@ -1985,20 +2046,24 @@ impl Controller {
         let mut groups: HashMap<EngineKind, Vec<Slot>> = HashMap::new();
         let mut upstreams = HashMap::new();
         for ((n, k), port) in plan.into_iter().zip(ports) {
-            upstreams.insert(n.id.clone(), Upstream { port, name: n.name.clone(), engine: k, udp: n.protocol.udp() });
             groups.entry(k).or_default().push((n, port));
         }
         let mut procs = Vec::new();
         let mut errors = Vec::new();
-        for (kind, slots) in groups {
-            match self.spawn_engine(kind, &slots).await {
-                Ok(p) => procs.push(p),
+        for (kind, mut slots) in groups {
+            match self.spawn_engine(kind, &mut slots, failures).await {
+                Ok(p) => {
+                    for (n, port) in slots {
+                        upstreams.insert(n.id.clone(), Upstream { port, name: n.name.clone(), engine: kind, udp: n.protocol.udp() });
+                    }
+                    procs.push(p);
+                }
                 Err(e) => {
                     // Keep going with the other engine; its nodes stay usable.
-                    self.logs.push(format!("[hub] {e}"));
                     for (n, _) in &slots {
-                        upstreams.remove(&n.id);
+                        failures.insert(n.id.clone(), format!("{} could not start; see the engine log", kind.label()));
                     }
+                    self.logs.push(format!("[hub] {e}"));
                     errors.push(e);
                 }
             }
@@ -2044,18 +2109,18 @@ impl Controller {
     /// actually carry traffic? If not, and Smart Connect is on, take the fastest node that
     /// answers. Otherwise refuse: a "connected" VPN through a dead server only misleads.
     /// Errors start with a tag the UI recognises: `[node-down] name :: detail` or `[no-node]`.
-    async fn check_before_switch(&self, st: &mut State, latency: &mut HashMap<String, Latency>, s: &Session) -> Result<(), String> {
+    async fn check_before_switch(&self, st: &mut State, latency: &mut HashMap<String, Latency>, s: &Session, failures: &HashMap<String, String>) -> Result<(), String> {
         let url = st.settings.test_url.clone();
         if !probe_url_ok(&url) {
             self.logs.push("[check] skipped: the latency test URL is not http:// or https://");
             return Ok(());
         }
         let selected = st.selected.clone().unwrap_or_default();
-        let name = s.upstreams.get(&selected).map(|u| u.name.clone()).unwrap_or_else(|| selected.clone());
+        let name = st.nodes.iter().find(|n| n.id == selected).map(|n| n.name.clone()).unwrap_or_else(|| selected.clone());
         self.step("check", Some(name.clone()));
         let first = match s.upstreams.get(&selected) {
             Some(u) => Self::probe_node(u.port, &url).await,
-            None => Err("its engine did not start".into()),
+            None => Err(failures.get(&selected).cloned().unwrap_or_else(|| "its engine did not start".into())),
         };
         let now = now_ms();
         let record = |latency: &mut HashMap<String, Latency>, id: &str, r: &Result<(u32, Option<u32>), String>| {
@@ -2127,6 +2192,18 @@ impl Controller {
     }
 
     async fn connect_locked(&self, g: &mut Inner) -> Result<(), String> {
+        let result = self.start_session(g).await;
+        #[cfg(target_os = "linux")]
+        if result.is_err() && self.kill_armed.load(Relaxed) && g.session.is_none() {
+            // Failure before helper startup must also remove preflight exceptions.
+            if let Err(e) = crate::linux_tun::prepare_bypass(&[]).await {
+                self.logs.error(format!("[killswitch] could not clear server exceptions: {e}"));
+            }
+        }
+        result
+    }
+
+    async fn start_session(&self, g: &mut Inner) -> Result<(), String> {
         let _done = ProgressDone(self);
         self.step("prepare", None);
         #[cfg(windows)]
@@ -2227,8 +2304,17 @@ impl Controller {
         // Android always, Linux in TUN: engines get IP addresses (resolved here, before the TUN
         // is up) — Go cannot use Android's DNS, and on Linux the TUN would answer with fake IPs.
         let pin = cfg!(target_os = "android") || (cfg!(target_os = "linux") && tun);
-        let engine_nodes = if pin { self.pin_servers(nodes.clone(), &settings.direct_dns).await } else { nodes.clone() };
-        let mut server_ips: Vec<std::net::IpAddr> = engine_nodes.iter().filter_map(|n| n.server.parse().ok()).collect();
+        let engine_nodes = if pin {
+            self.step("dns", None);
+            tokio::select! {
+                nodes = self.pin_servers(nodes.clone(), &settings.direct_dns) => nodes,
+                _ = self.cancel_dns.notified() => return Err("Connection cancelled".into()),
+            }
+        } else { nodes.clone() };
+        self.step("engines", None);
+        let mut failures = HashMap::new();
+        let (engine_procs, upstreams) = self.start_engines(&engine_nodes, &mut failures).await?;
+        let mut server_ips: Vec<std::net::IpAddr> = engine_nodes.iter().filter(|n| upstreams.contains_key(&n.id)).filter_map(|n| n.server.parse().ok()).collect();
         server_ips.push(resolver::parse_dns_server(&settings.direct_dns, "8.8.8.8:53").ip());
         server_ips.sort();
         server_ips.dedup();
@@ -2238,8 +2324,6 @@ impl Controller {
             let bypass: Vec<_> = server_ips.iter().copied().filter(|ip| *ip != dns).collect();
             crate::linux_tun::prepare_bypass(&bypass).await?;
         }
-        self.step("engines", None);
-        let (engine_procs, upstreams) = self.start_engines(&engine_nodes).await?;
         // In TUN modes the OS resolver would answer with fake IPs: use plain DNS.
         let resolver = Arc::new(if tun { Resolver::udp_from_setting(&settings.direct_dns) } else { Resolver::system() });
         let geo = self.load_geo(&g.state.rules);
@@ -2285,7 +2369,7 @@ impl Controller {
         // a dead node costs the user nothing, not even a moment without internet.
         {
             let inner = &mut *g;
-            if let Err(e) = self.check_before_switch(&mut inner.state, &mut inner.latency, &s).await {
+            if let Err(e) = self.check_before_switch(&mut inner.state, &mut inner.latency, &s, &failures).await {
                 self.teardown(s).await;
                 return Err(e);
             }
@@ -2295,7 +2379,8 @@ impl Controller {
             Mode::SystemProxy => match sys::set_system_proxy(settings.listen_port) {
                 Ok(true) => {
                     s.system_proxy = true;
-                    g.state.proxy_dirty = true;
+                    // The proxy backup doubles as a durable recovery marker.
+                    g.state.proxy_dirty = false;
                     self.save(&g.state).map(|()| {
                         self.logs.push(format!("[hub] system proxy → 127.0.0.1:{}", settings.listen_port));
                     })
@@ -2594,6 +2679,25 @@ impl Controller {
     }
 
     async fn check_session(&self, g: &mut Inner) {
+        if let Some(s) = g.session.as_mut() {
+            let mut failed = Vec::new();
+            s.engines.retain_mut(|p| {
+                if let Some(status) = p.exited() {
+                    self.logs.error(format!("[hub] {} exited ({status})", p.kind.label()));
+                    failed.push(p.kind);
+                    false
+                } else { true }
+            });
+            if !failed.is_empty() {
+                // Keep the tunnel up: missing upstreams are blocked by Routing::via.
+                s.upstreams.retain(|_, u| !failed.contains(&u.engine));
+                s.hub.update(routing_for(&g.state, s));
+                if g.state.selected.as_ref().is_some_and(|id| !s.upstreams.contains_key(id)) {
+                    self.set_health("degraded", None, Some("Engine exited; reconnect to restart it".into()));
+                    self.smart_kick.store(true, Relaxed);
+                }
+            }
+        }
         if let Some(error) = g.session.as_ref().and_then(Session::tun_failure) {
             self.logs.error(format!("[tun] {error}"));
             if let Some(session) = g.session.take() {
@@ -2631,8 +2735,13 @@ impl Controller {
         drop(dns_guard);
     }
 
+    pub fn cancel_pending_dns(&self) {
+        self.cancel_dns.notify_waiters();
+    }
+
     /// The user disconnects (or quits): the kill switch is lifted as well.
     pub async fn disconnect(&self) {
+        self.cancel_pending_dns();
         let mut g = self.inner.lock().await;
         let armed = self.kill_armed.swap(false, Relaxed);
         self.drop_session_locked(&mut g).await;
@@ -2657,7 +2766,7 @@ impl Controller {
         }
         self.set_health("unknown", None, None);
         self.route_health.lock().unwrap().clear();
-        if g.state.proxy_dirty {
+        if g.state.proxy_dirty && !sys::proxy_pending() && sys::unset_system_proxy().is_ok() {
             g.state.proxy_dirty = false;
             let _ = self.save(&g.state);
         }
@@ -2680,9 +2789,11 @@ impl Controller {
     /// added after connecting are not in them yet, so they get temporary engines of their own —
     /// before, they simply failed with "engine did not start" until Mosaic was restarted.
     pub async fn test_nodes(&self, only: Option<&[String]>) -> Result<(), String> {
-        let (all, url, existing) = {
+        let (all, url, existing, pin_dns) = {
             let g = self.inner.lock().await;
-            (g.state.nodes.clone(), g.state.settings.test_url.clone(), g.session.as_ref().map(|s| s.upstreams.clone()))
+            let pin = cfg!(target_os = "android") || (cfg!(target_os = "linux") && g.state.settings.mode == Mode::Tun);
+            (g.state.nodes.clone(), g.state.settings.test_url.clone(), g.session.as_ref().map(|s| s.upstreams.clone()),
+                pin.then(|| g.state.settings.direct_dns.clone()))
         };
         let nodes: Vec<Node> = all.into_iter().filter(|n| only.map_or(true, |ids| ids.contains(&n.id))).collect();
         if nodes.is_empty() {
@@ -2692,6 +2803,7 @@ impl Controller {
         let mut upstreams = existing.unwrap_or_default();
         let missing: Vec<Node> = nodes.iter().filter(|n| !upstreams.contains_key(&n.id) && n.effective_engine().is_ok()).cloned().collect();
         let mut temp = Vec::new();
+        let mut failures = HashMap::new();
         if !missing.is_empty() {
             if connected {
                 self.logs.push(format!(
@@ -2699,7 +2811,11 @@ impl Controller {
                     missing.len()
                 ));
             }
-            match self.start_engines(&missing).await {
+            let missing = match pin_dns {
+                Some(dns) => self.pin_servers(missing, &dns).await,
+                None => missing,
+            };
+            match self.start_engines(&missing, &mut failures).await {
                 Ok((p, u)) => {
                     temp = p;
                     upstreams.extend(u);
@@ -2731,7 +2847,7 @@ impl Controller {
         let mut g = self.inner.lock().await;
         for n in &nodes {
             if !upstreams.contains_key(&n.id) {
-                let why = n.effective_engine().err().unwrap_or_else(|| "engine did not start".into());
+                let why = failures.remove(&n.id).or_else(|| n.effective_engine().err()).unwrap_or_else(|| "engine did not start".into());
                 g.latency.insert(n.id.clone(), Latency { ms: None, rtt: None, error: Some(why), at_ms: now });
             }
         }
@@ -2767,6 +2883,66 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires the packaged Linux engines and an isolated MOSAIC_HOME"]
+    async fn bundled_engines_isolate_invalid_outbounds() {
+        let home = PathBuf::from(std::env::var_os("MOSAIC_HOME").unwrap());
+        assert!(!home.exists(), "use a fresh test directory");
+        let ctl = Controller::load();
+        let good = links::parse_link("trojan://demo@203.0.113.8:443?security=tls&sni=example.org").unwrap();
+        let bad = links::parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.7:443?security=reality&pbk=invalid&sni=example.org").unwrap();
+        let socks = links::parse_link("socks://127.0.0.1:1080").unwrap();
+        let mut bad_ss = socks.clone();
+        bad_ss.id = "bad-ss".into();
+        bad_ss.protocol = Protocol::Shadowsocks { method: "2022-blake3-aes-128-gcm".into(), password: "YQ==".into() };
+        let mut failures = HashMap::new();
+        let (processes, ups) = ctl.start_engines(&[bad, good.clone(), socks.clone(), bad_ss], &mut failures).await.unwrap();
+        for p in processes {
+            p.stop().await;
+        }
+        assert_eq!(ups.len(), 2, "{:?}", ctl.logs());
+        assert_eq!(failures.len(), 2);
+        assert!(ups.contains_key(&good.id) && ups.contains_key(&socks.id));
+    }
+
+    #[tokio::test]
+    async fn audit_transport_error_is_redacted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sub/AUDIT_PATH?token=AUDIT_QUERY", listener.local_addr().unwrap());
+        drop(listener);
+        let error = fetch(url, "Audit".into()).await.err().unwrap();
+        assert!(!error.contains("AUDIT_PATH") && !error.contains("AUDIT_QUERY"), "{error}");
+    }
+
+    #[test]
+    fn audit_invalid_link_report() {
+        let res = links::parse_text("trojan://AUDIT_PASSWORD@example.org:443?type=unknown");
+        assert!(res.nodes.is_empty());
+        let text = crate::diag::redact(&res.errors[0], &crate::diag::secrets(&State::default()));
+        assert!(!text.contains("AUDIT_PASSWORD"), "{text}");
+    }
+
+    #[test]
+    fn audit_removed_subscription_report() {
+        let logs = LogBuf::new(50);
+        logs.push("[subs] demo.example: http://demo.example/AUDIT_PATH?token=AUDIT_QUERY: Connection failed");
+        let text = crate::diag::redact(&logs.since(0)[0].msg, &crate::diag::secrets(&State::default()));
+        assert!(!text.contains("AUDIT_QUERY"), "{text}");
+        let old = crate::diag::redact("failed https://example.org/AUDIT_PATH?token=AUDIT_QUERY", &[]);
+        assert!(!old.contains("AUDIT_PATH") && !old.contains("AUDIT_QUERY"));
+    }
+
+    #[test]
+    fn audit_duplicate_subscription_survives_removal() {
+        let mut state = State::default();
+        let node = links::parse_link("trojan://demo@example.org:443#Demo").unwrap();
+        merge_nodes(&mut state, vec![node.clone()], Some("https://a.example/"));
+        merge_nodes(&mut state, vec![node], Some("https://b.example/"));
+        state.nodes.retain(|n| n.source.as_deref() != Some("https://b.example/"));
+        assert_eq!(state.nodes.len(), 1);
+    }
 
     #[tokio::test]
     async fn subscription_fetch_sends_default_agent_when_saved_value_is_blank() {

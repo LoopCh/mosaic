@@ -18,10 +18,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 pub const TUN_NAME: &str = "Mosaic";
-pub const HELPER_ARG: &str = "run-v3";
+pub const HELPER_ARG: &str = "run-v4";
 pub const CLEAN_ARG: &str = "clean-v2";
-/// The helper's protocol: 4 — `run-v3` with the Tailscale flag.
-const HELPER_PROTOCOL: &[u8] = b"4\n";
+/// Protocol 5: IPv4 and IPv6 server exceptions, removed on hold.
+const HELPER_PROTOCOL: &[u8] = b"5\n";
 /// Routing table where the helper keeps the route for Tailscale's marked UDP.
 pub const EXEMPT_TABLE: &str = "42759";
 
@@ -78,8 +78,8 @@ pub fn helper_binary() -> Result<PathBuf, String> {
 
 /// Allow new engine endpoints through a held native TUN before probing them.
 pub(crate) async fn prepare_bypass(server_ips: &[IpAddr]) -> Result<(), String> {
-    let ips = server_ips.iter().filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>().join(",");
-    prepare_held("bypass-v2", &[&ips]).await
+    let ips = server_ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    prepare_held("bypass-v3", &[&ips]).await
 }
 
 /// Refresh the physical-interface exception before resolving engine endpoints.

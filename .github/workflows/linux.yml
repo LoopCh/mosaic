@@ -62,6 +62,12 @@ jobs:
           MOSAIC_TEST_XRAY: ${{ github.workspace }}/engines/xray
         run: cargo test --release -p mosaic-core --features native-tun bundled_xray_accepts_config -- --ignored
 
+      - name: Verify isolation of bad Xray and sing-box profiles
+        env:
+          MOSAIC_HOME: ${{ runner.temp }}/mosaic-test-${{ github.run_attempt }}
+          MOSAIC_ENGINES: ${{ github.workspace }}/engines
+        run: cargo test --release -p mosaic-core --features native-tun bundled_engines_isolate_invalid_outbounds -- --ignored
+
       # Shipped next to Mosaic (/usr/bin): creates the interface for the native TUN stack.
       - name: TUN helper
         run: |

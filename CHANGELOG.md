@@ -2,6 +2,14 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.13.10 — Xray connection fix
+
+- Fix startup on Android, Windows and Linux with Xray 26.12.22. Mosaic now writes flat outbound
+  settings for VLESS, VMess, Trojan, Shadowsocks, SOCKS and HTTP. Existing profiles are preserved.
+- Skip Xray nodes that request disabled certificate verification or use unencrypted VLESS or Trojan
+  on public IPs, so they no longer prevent other nodes from starting. The log explains the reason.
+- Check the generated configuration with the bundled Xray during packaging.
+
 ## 0.13.9 — Tailscale direct connections
 
 - **Tailscale on Linux** no longer falls back to DERP relays while Mosaic TUN is on. Tailscale's own UDP

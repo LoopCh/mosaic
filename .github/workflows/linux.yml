@@ -57,6 +57,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash ./scripts/get-engines-linux.sh
 
+      - name: Validate generated config with bundled Xray
+        env:
+          MOSAIC_TEST_XRAY: ${{ github.workspace }}/engines/xray
+        run: cargo test --release -p mosaic-core --features native-tun bundled_xray_accepts_config -- --ignored
+
       # Shipped next to Mosaic (/usr/bin): creates the interface for the native TUN stack.
       - name: TUN helper
         run: |

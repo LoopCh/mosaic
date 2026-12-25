@@ -1962,14 +1962,24 @@ impl Controller {
     /// Start one process per engine with one SOCKS inbound per node.
     async fn start_engines(&self, nodes: &[Node]) -> Result<(Vec<EngineProcess>, HashMap<String, Upstream>), String> {
         let mut plan: Vec<(Node, EngineKind)> = Vec::new();
+        let mut first_error = None;
         for n in nodes {
             match n.effective_engine() {
+                Ok(EngineKind::Xray) => {
+                    if let Some(reason) = engines::xray::incompatibility(n) {
+                        let error = format!("'{}' skipped: {reason}", n.name);
+                        self.logs.warn(format!("[hub] {error}"));
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                    plan.push((n.clone(), EngineKind::Xray));
+                }
                 Ok(k) => plan.push((n.clone(), k)),
                 Err(e) => self.logs.push(format!("[hub] '{}' skipped: {e}", n.name)),
             }
         }
         if plan.is_empty() {
-            return Err("No node is supported by the available engines".into());
+            return Err(first_error.unwrap_or_else(|| "No node is supported by the available engines".into()));
         }
         let ports = process::alloc_ports(plan.len())?;
         let mut groups: HashMap<EngineKind, Vec<Slot>> = HashMap::new();

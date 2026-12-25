@@ -38,6 +38,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/get-engines.ps1
 
+      - name: Validate generated config with bundled Xray
+        env:
+          MOSAIC_TEST_XRAY: ${{ github.workspace }}/engines/xray.exe
+        run: cargo test --release -p mosaic-core bundled_xray_accepts_config -- --ignored
+
       - name: Build installer (Tauri + NSIS)
         working-directory: app/src-tauri
         run: npx --yes @tauri-apps/cli@2.13.0 build

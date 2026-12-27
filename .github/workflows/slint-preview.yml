@@ -1,0 +1,54 @@
+name: Slint preview
+on:
+  push:
+    tags: ["slint-preview-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: app/slint-preview
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Package Linux x64
+        if: runner.os == 'Linux'
+        run: tar -czf Mosaic-Slint-Preview-linux-x64.tar.gz README.md -C target/release mosaic-slint-preview
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path README.md,target/release/mosaic-slint-preview.exe -DestinationPath Mosaic-Slint-Preview-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ runner.os }}
+          path: app/slint-preview/Mosaic-Slint-Preview-*
+          if-no-files-found: error
+  preview:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-*
+          merge-multiple: true
+          path: out
+      - name: Publish isolated demo only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/slint-preview/Cargo.toml)
+          test "$GITHUB_REF_NAME" = "slint-preview-$version"
+          (cd out && sha256sum Mosaic-* > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+            --title "Mosaic $version · Slint UI demo" --notes-file app/slint-preview/README.md out/*

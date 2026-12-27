@@ -1,0 +1,15 @@
+[package]
+name = "mosaic-slint-preview"
+version = "0.14.1"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+# Independent dependency graph: the stable desktop, core and APK don't pull in Slint.
+[workspace]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-18", "accessibility"] }
+
+[profile.release]
+strip = true

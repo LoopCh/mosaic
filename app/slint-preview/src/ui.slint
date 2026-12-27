@@ -1,0 +1,177 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct Endpoint {
+    id: int, country: string, name: string, engine: string, latency: int,
+}
+
+component Label inherits Text {
+    color: #eeeef7;
+    font-size: 15px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Action inherits Rectangle {
+    in property <string> caption;
+    in property <bool> primary;
+    in property <bool> selected;
+    callback activated();
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { root.activated(); }
+    forward-focus: focus;
+    min-height: 42px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: focus.has-focus ? #b7aaff : #ffffff12;
+    background: touch.pressed ? #493782 : primary ? (touch.has-hover ? #8b70ff : #704ff0)
+        : selected ? #352966 : touch.has-hover ? #2a2d42 : #1c2031;
+    Label { text: root.caption; horizontal-alignment: center; font-weight: 600; }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.activated(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
+}
+
+component Panel inherits Rectangle {
+    background: #161928;
+    border-radius: 18px;
+    border-width: 1px;
+    border-color: #292d40;
+}
+
+component Metric inherits Panel {
+    in property <string> caption;
+    in property <string> value;
+    in property <color> accent;
+    VerticalLayout {
+        padding: 18px;
+        Label { text: root.caption; color: #a7aec6; font-size: 14px; }
+        Label { text: root.value; color: root.accent; font-weight: 700; font-size: 23px; }
+    }
+}
+
+export component Dashboard inherits Window {
+    title: "Mosaic · Slint Preview";
+    background: #0e101a;
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 800px;
+    min-height: 580px;
+    in property <[Endpoint]> nodes;
+    in-out property <Endpoint> current;
+    callback search(string);
+    property <bool> ru: true;
+    property <bool> online: false;
+    property <bool> listing: false;
+    property <bool> tun: true;
+    property <string> ms: ru ? " мс" : " ms";
+    HorizontalLayout {
+        Rectangle {
+            width: 194px;
+            background: #121521;
+            VerticalLayout {
+                padding: 18px; spacing: 10px;
+                HorizontalLayout {
+                    height: 64px; spacing: 12px;
+                    Rectangle {
+                        width: 32px;
+                        for c[i] in [#8567ff, #4bc7fb, #42dfb1, #ff85bc]: Rectangle {
+                            x: Math.mod(i, 2) * 17px; y: 16px + floor(i / 2) * 17px;
+                            width: 14px; height: 14px; border-radius: 4px; background: c;
+                        }
+                    }
+                    Label { text: "Mosaic"; font-size: 23px; font-weight: 700; }
+                }
+                Action { caption: root.ru ? "Главная" : "Overview"; selected: !root.listing; activated => { root.listing = false; } }
+                Action { caption: root.ru ? "Серверы" : "Servers"; selected: root.listing; activated => { root.listing = true; } }
+                Rectangle { vertical-stretch: 1; }
+                Action { caption: root.ru ? "English" : "Русский"; activated => { root.ru = !root.ru; } }
+                Label { text: "Slint   /   0.14.1"; color: #9097b3; horizontal-alignment: center; font-size: 13px; }
+            }
+        }
+        VerticalLayout {
+            padding: 24px; spacing: 16px;
+            HorizontalLayout {
+                height: 44px;
+                Label { text: root.listing ? (root.ru ? "Серверы" : "Servers") : (root.ru ? "Подключение" : "Connection"); font-size: 24px; font-weight: 700; }
+                Label { text: root.ru ? "ДЕМО  /  VPN не меняется" : "DEMO  /  No VPN changes"; color: #f3c379; horizontal-alignment: right; font-size: 14px; }
+            }
+            if !root.listing: VerticalLayout {
+                spacing: 16px;
+                Panel {
+                    vertical-stretch: 1;
+                    background: @linear-gradient(125deg, #221e40, #141929);
+                    VerticalLayout {
+                        padding: 16px; spacing: 10px; alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 92px; height: 92px;
+                                border-radius: self.width / 2; border-width: 3px;
+                                border-color: root.online ? #46ddb3 : #8e77ff;
+                                background: root.online ? #183834 : #312855;
+                                Label { text: root.current.country; font-size: 26px; font-weight: 700; horizontal-alignment: center; }
+                            }
+                        }
+                        Label { text: root.online ? (root.ru ? "Демо: подключено" : "Demo: connected") : (root.ru ? "Демо: отключено" : "Demo: offline");
+                            font-size: 25px; font-weight: 700; horizontal-alignment: center; }
+                        Label { text: root.current.name + "   /   " + root.current.engine; color: #b6bbd2; horizontal-alignment: center; }
+                        HorizontalLayout {
+                            alignment: center;
+                            Action { width: 210px; height: 46px; primary: !root.online;
+                                caption: root.online ? (root.ru ? "Отключить" : "Disconnect") : (root.ru ? "Подключить" : "Connect");
+                                activated => { root.online = !root.online; }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px; height: 46px;
+                    Action { width: 84px; caption: "TUN"; selected: root.tun; activated => { root.tun = true; } }
+                    Action { width: 104px; caption: root.ru ? "Прокси" : "Proxy"; selected: !root.tun; activated => { root.tun = false; } }
+                    Action { horizontal-stretch: 1; caption: root.ru ? "Сменить сервер  ›" : "Change server  ›"; activated => { root.listing = true; } }
+                }
+                HorizontalLayout {
+                    height: 104px; spacing: 12px;
+                    Metric { caption: root.ru ? "Загрузка" : "Download"; value: root.online ? (root.ru ? "4,2 МБ/с" : "4.2 MB/s") : "—"; accent: #61ccff; }
+                    Metric { caption: root.ru ? "Отдача" : "Upload"; value: root.online ? (root.ru ? "316 КБ/с" : "316 KB/s") : "—"; accent: #b69aff; }
+                    Metric { caption: root.ru ? "Задержка" : "Latency"; value: root.current.latency + root.ms; accent: #57dfb7; }
+                }
+            }
+            if root.listing: VerticalLayout {
+                spacing: 12px;
+                LineEdit {
+                    height: 44px;
+                    placeholder-text: root.ru ? "Город, страна или движок" : "City, country or engine";
+                    edited(value) => { root.search(value); }
+                }
+                if root.nodes.length == 0: Label { text: root.ru ? "Ничего не найдено" : "No results"; }
+                ListView {
+                    for node in root.nodes: Rectangle {
+                        height: 68px;
+                        Panel {
+                            height: 60px;
+                            background: root.current.id == node.id ? #2b254e : #171b2a;
+                            HorizontalLayout {
+                                padding: 9px; spacing: 12px;
+                                Label { width: 38px; text: node.country; color: #b09aff; horizontal-alignment: center; font-weight: 700; }
+                                Label { text: node.name; horizontal-stretch: 1; }
+                                Label { width: 78px; text: node.engine; color: #a7aec6; }
+                                Label { width: 72px; text: node.latency + root.ms; color: #57dfb7; }
+                                Action { width: 116px; selected: root.current.id == node.id;
+                                    caption: self.selected ? (root.ru ? "Выбран" : "Selected") : (root.ru ? "Выбрать" : "Select");
+                                    activated => { root.current = node; root.listing = false; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed listing => { if !listing { root.search(""); } }
+}

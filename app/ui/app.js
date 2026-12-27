@@ -197,6 +197,7 @@ function show(v) {
   $$('.view').forEach((s) => s.classList.toggle('active', s.id === 'view-' + v));
   if (v === 'rules') renderRules();
   if (v === 'settings') renderSettings();
+  if (v === 'check') syncSiteForm();
   if (v === 'nodes') { nodesKey = ''; renderNodes(); }
   if (v === 'engines') { renderEngines(); if (!Object.keys(versions).length) loadEngineVersions().catch(() => {}); }
   if (v === 'home' && snap) renderHome();
@@ -204,6 +205,7 @@ function show(v) {
 }
 
 function releaseView(previous) {
+  if (previous === 'check') stopSiteCheck();
   if (previous === 'nodes') {
     $('#node-list').replaceChildren();
     nodesKey = '';
@@ -273,6 +275,7 @@ async function poll() {
     if (view === 'home') renderHome();
     if (view === 'nodes') renderNodes();
     if (view === 'engines') renderEngines();
+    if (view === 'check') syncSiteForm();
   } catch (e) {
     console.error(e);
   }
@@ -2351,10 +2354,174 @@ async function openAppsPicker(event) {
 $('#set-appsmode').addEventListener('click', openAppsPicker);
 $('#btn-apps').addEventListener('click', openAppsPicker);
 
+// ------------------------------------------------------------------ on-demand site checks
+const siteForm = $('#site-form'), siteInput = $('#site-input'), siteState = $('#site-state');
+const siteFirst = $('#site-first'), siteSecond = $('#site-second'), siteResults = $('#site-results');
+let siteRun = null, siteKey = '', siteSession = null;
+
+function siteMessage(text, error = false) {
+  siteState.textContent = text;
+  siteState.classList.toggle('site-error', error);
+}
+
+function syncSiteForm() {
+  if (!snap || siteRun) return;
+  const session = snap.status.since_ms;
+  const key = JSON.stringify([lang, session, snap.selected, snap.nodes.map(n => [n.id, n.name, n.effective])]);
+  if (siteKey !== key) {
+    siteKey = key;
+    const reset = session !== siteSession;
+    siteSession = session;
+    const first = reset ? snap.selected : siteFirst.value;
+    const second = reset ? '' : siteSecond.value;
+    const options = snap.nodes.map(n =>
+      `<option value="${esc(n.id)}">${esc(n.name)}${n.effective ? ' · ' + engineName(n.effective) : ''}${n.id === snap.selected ? ' · ' + esc(t('site.active')) : ''}</option>`).join('');
+    siteFirst.innerHTML = options;
+    siteSecond.innerHTML = `<option value="">${esc(t('site.none'))}</option>` + options;
+    siteFirst.value = snap.nodes.some(n => n.id === first) ? first : (snap.selected || '');
+    siteSecond.value = snap.nodes.some(n => n.id === second) ? second : '';
+    if (reset) {
+      siteResults.replaceChildren();
+      siteMessage('');
+    }
+  }
+  if (siteFirst.value === siteSecond.value) siteSecond.value = '';
+  for (const opt of siteSecond.options) opt.disabled = !!opt.value && opt.value === siteFirst.value;
+  $('#site-start').disabled = !snap.status.connected || !siteFirst.value;
+  if (!snap.status.connected) siteMessage(t('site.offline'));
+}
+
+function siteDomains(value) {
+  const domains = new Set();
+  // Split pasted URLs only on whitespace. A comma in a URL can be part of a token.
+  const parts = /[/?#]/.test(value) ? value.trim().split(/\s+/) : value.trim().split(/[,\s]+/);
+  for (const part of parts) {
+    if (!part || part.includes('\\') || /^(?!https:)[a-z]+:\/\//i.test(part)) throw Error();
+    const url = new URL(/^https:\/\//i.test(part) ? part : 'https://' + part);
+    const host = url.hostname.replace(/\.$/, '');
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || !host.includes('.') ||
+        host.length > 253 || /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+        /\.(localhost|local|lan|internal|onion|home\.arpa)$/.test(host) ||
+        !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw Error();
+    domains.add(host);
+  }
+  if (!domains.size || domains.size > 5) throw Error();
+  return [...domains];
+}
+
+function siteOutcome(r) {
+  if (r.error) return ['error', t('site.' + r.error)];
+  if (r.status >= 400) return ['warn', t(r.status >= 500 ? 'site.server' : 'site.refused', r.status)];
+  if (r.status >= 300) return ['warn', t('site.redirect', r.status)];
+  return ['ok', t('site.ok', r.status)];
+}
+
+function siteResult(r, name) {
+  const [tone, title] = siteOutcome(r);
+  const ms = value => value == null ? '—' : t('site.ms', value);
+  const row = (label, value, cls = '') => `<div><dt>${esc(label)}</dt><dd class="${cls}">${esc(value)}</dd></div>`;
+  const dnsBad = r.dns && !['ipv4', 'ipv6'].includes(r.dns);
+  return `<section class="site-result">
+    <b>${esc(name)}</b>
+    <strong class="site-${tone}">${esc(title)}</strong>
+    <dl class="small">
+      ${r.dns ? row(t('site.resolver'), t('site.dns.' + r.dns), dnsBad ? 'site-warn' : '') : ''}
+      ${row(t('site.proxy'), ms(r.proxy_ms))}
+      ${row(t('site.tls'), r.tls ? `TLS ${r.tls} · ${ms(r.tls_ms)}` : '—')}
+      ${row(t('site.time'), r.error === 'unavailable' ? '—' : ms(r.elapsed_ms))}
+    </dl>
+    ${dnsBad && r.status ? `<p class="site-warn small site-advice">${esc(t('site.dnsNote'))}</p>` : ''}
+  </section>`;
+}
+
+function showSiteReport(report, names) {
+  const { outcome, needs_application } = report.route;
+  const route = outcome ? t('routePreview.result',
+    outcome.rule_index == null ? t('routePreview.final') : t('site.rule', outcome.rule_index + 1),
+    outcome.outbound === 'node' ? outcome.node : t(outcome.outbound === 'unavailable' ? 'routePreview.unavailable' : 'target.' + outcome.outbound))
+    : t('site.needsDns');
+  const labels = report.results.map(r => siteOutcome(r)[0]);
+  const partial = labels.includes('ok') && labels.some(label => label !== 'ok');
+  const advice = partial ? t('site.diff', names[labels.indexOf('ok')])
+    : labels.includes('error') ? t(report.results.length === 1 ? 'site.try' : 'site.both') : '';
+  siteResults.insertAdjacentHTML('beforeend', `<article class="card site-report">
+    <h2>${esc(report.host)}</h2>
+    <p class="small muted">${esc(t('site.route', route))} ${needs_application ? esc(t('site.appRule')) : ''}</p>
+    <div class="site-grid">${report.results.map((r, i) => siteResult(r, names[i])).join('')}</div>
+    ${advice ? `<p class="site-advice">${esc(advice)}</p>` : ''}
+  </article>`);
+  // Whitelist fields: no domain, rule text, profile names, IDs or URLs.
+  const copy = document.createElement('button');
+  copy.className = 'btn row';
+  copy.textContent = t('site.copy');
+  copy.onclick = () => copyText(report.results.map((r, i) =>
+    `#${i + 1} DNS=${r.dns ?? '-'} SOCKS(ms)=${r.proxy_ms ?? '-'} TLS=${r.tls ?? '-'} TLS(ms)=${r.tls_ms ?? '-'} HTTP=${r.status ?? '-'} total(ms)=${r.elapsed_ms} error=${r.error ?? '-'}`
+  ).join('\n'), t('logs.reportCopied'));
+  siteResults.lastElementChild.append(copy);
+}
+
+function stopSiteCheck() {
+  if (!siteRun || siteRun.cancelled) return;
+  siteRun.cancelled = true;
+  $('#site-stop').disabled = true;
+  invoke('cancel_site_check').catch(() => {});
+}
+$('#site-stop').onclick = stopSiteCheck;
+window.addEventListener('pagehide', stopSiteCheck);
+$('#site-clear').onclick = () => {
+  siteInput.value = '';
+  siteResults.replaceChildren();
+  siteMessage('');
+  syncSiteForm();
+  siteInput.focus();
+};
+siteForm.addEventListener('input', () => {
+  if (siteRun) return;
+  siteResults.replaceChildren();
+  siteMessage('');
+  syncSiteForm();
+});
+siteForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (siteRun || !snap?.status.connected || !siteFirst.value) return;
+  let hosts;
+  try { hosts = siteDomains(siteInput.value); }
+  catch { siteMessage(t('site.invalid'), true); siteInput.focus(); return; }
+  siteInput.value = hosts.join(', ');
+  const nodes = [siteFirst.value, siteSecond.value].filter(Boolean);
+  const names = nodes.map(id => snap.nodes.find(n => n.id === id)?.name || '—');
+  const run = siteRun = { cancelled: false };
+  const since_ms = snap.status.since_ms, dns = $('#site-dns').checked;
+  const controls = [siteFirst, siteSecond, siteInput, $('#site-dns'), $('#site-start'), $('#site-clear')];
+  for (const el of controls) el.disabled = true;
+  $('#site-stop').classList.remove('hidden');
+  siteResults.replaceChildren();
+  let passed = 0;
+  try {
+    for (const [i, host] of hosts.entries()) {
+      siteMessage(t('site.progress', i + 1, hosts.length, host));
+      const report = await invoke('check_site', { request: { host, nodes, since_ms, dns } });
+      if (run.cancelled) break;
+      showSiteReport(report, names);
+      passed += report.results.filter(r => r.status >= 200 && r.status < 300).length;
+    }
+    siteMessage(run.cancelled ? t('site.cancelled') : t('site.done', passed, hosts.length * nodes.length));
+  } catch (e) {
+    const code = run.cancelled ? 'cancelled' : String(e);
+    siteMessage(t('site.' + (['busy', 'invalid', 'disconnected', 'cancelled'].includes(code) ? code : 'failed')), code !== 'cancelled');
+  } finally {
+    siteRun = null;
+    for (const el of controls) el.disabled = false;
+    $('#site-stop').classList.add('hidden');
+    $('#site-stop').disabled = false;
+    syncSiteForm();
+  }
+});
+
 // ------------------------------------------------------------------ go
 document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && /^[1-7]$/.test(e.key)) {
-    const views = ['home', 'nodes', 'rules', 'conns', 'engines', 'logs', 'settings'];
+  if (e.ctrlKey && /^[1-8]$/.test(e.key)) {
+    const views = ['home', 'nodes', 'rules', 'conns', 'engines', 'logs', 'settings', 'check'];
     show(views[+e.key - 1]);
     e.preventDefault();
   }

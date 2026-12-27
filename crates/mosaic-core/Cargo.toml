@@ -1,6 +1,6 @@
 [package]
 name = "mosaic-core"
-version = "0.13.11"
+version = "0.14.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Mosaic hub: unified config model, routing and engine orchestration"
@@ -11,6 +11,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 ureq = "2.10"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+url = "2"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"

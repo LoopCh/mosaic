@@ -27,6 +27,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></svg><span data-i18n="nav.more"></span>
       </button>
       <div class="nav-secondary" id="nav-secondary">
+        <button data-view="check"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7.5"/><path d="m16 16 5 5M5 10h3l2-4 2 8 1-4h2"/></svg><span data-i18n="nav.check"></span></button>
         <button data-view="engines"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg><span data-i18n="nav.engines"></span></button>
         <button data-view="logs"><svg viewBox="0 0 24 24"><path d="M5 5h14M5 10h14M5 15h9M5 20h6"/></svg><span data-i18n="nav.logs"></span></button>
         <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span data-i18n="nav.settings"></span></button>
@@ -275,6 +276,31 @@
     </section>
 
     <!-- ENGINES -->
+    <section class="view" id="view-check">
+      <header class="view-head"><h1 data-i18n="site.title"></h1>
+        <button class="btn ghost" id="site-clear" type="button" data-i18n="site.clear"></button>
+      </header>
+      <p class="muted lead" data-i18n="site.lead"></p>
+      <form class="card site-form" id="site-form" autocomplete="off">
+        <label for="site-input"><span data-i18n="site.host"></span>
+          <input id="site-input" type="text" inputmode="url" autocomplete="off" autocapitalize="off"
+            spellcheck="false" maxlength="2048" placeholder="2ip.io, example.com" required aria-describedby="site-hint" />
+        </label>
+        <div class="muted small" id="site-hint" data-i18n="site.hint"></div>
+        <div class="site-grid">
+          <label><span data-i18n="site.first"></span><select id="site-first"></select></label>
+          <label><span data-i18n="site.second"></span><select id="site-second"></select></label>
+        </div>
+        <label class="check"><input type="checkbox" id="site-dns" checked><span data-i18n="site.dns"></span></label>
+        <div class="actions">
+          <button class="btn primary" type="submit" id="site-start" disabled data-i18n="site.start"></button>
+          <button class="btn hidden" type="button" id="site-stop" data-i18n="dlg.cancel"></button>
+          <span class="muted small" id="site-state" role="status"></span>
+        </div>
+      </form>
+      <div id="site-results"></div>
+    </section>
+
     <section class="view" id="view-engines">
       <header class="view-head"><h1 data-i18n="nav.engines"></h1>
         <div class="actions">

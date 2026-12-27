@@ -2,6 +2,18 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.14.0 — Website diagnostics
+
+- Check up to five HTTPS domains on demand through one or two nodes in an active
+  session, without changing the selected node, routes or Smart Connect scores.
+  Checks explicitly use the chosen nodes even when normal rules would block or
+  bypass the site. No direct fallback. The usual route is shown as an estimate.
+- See SOCKS, TLS certificate verification, HTTP status and timings independently
+  of the optional remote DNS check. Cancel the batch or retry after changing nodes.
+- Only the domain is used from HTTPS links. Checks request `/` without cookies,
+  skip redirects and do not save browsing history. Copy results without host or
+  node names. The chosen nodes and optional DNS service can see the domain.
+
 ## 0.13.11 — Subscription privacy and connection reliability
 
 - Keep subscription URLs and rejected share links out of network errors, new logs and diagnostics.

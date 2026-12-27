@@ -34,6 +34,7 @@ pub mod procinfo;
 mod proxy;
 pub mod resolver;
 pub mod rules;
+pub mod site_check;
 pub mod sniff;
 pub mod stats;
 pub mod store;

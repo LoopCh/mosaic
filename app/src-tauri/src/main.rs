@@ -83,6 +83,19 @@ async fn set_node_engine(ctl: Ctl<'_>, id: String, engine: EngineChoice) -> Resu
 }
 
 #[tauri::command]
+async fn check_site(
+    ctl: Ctl<'_>,
+    request: mosaic_core::site_check::Request,
+) -> Result<mosaic_core::site_check::Report, String> {
+    ctl.check_site(request).await
+}
+
+#[tauri::command]
+fn cancel_site_check(ctl: Ctl<'_>) {
+    ctl.cancel_site_check();
+}
+
+#[tauri::command]
 async fn preview_route(
     ctl: Ctl<'_>,
     request: mosaic_core::controller::RoutePreviewRequest,
@@ -482,6 +495,8 @@ fn main() {
             update_node,
             set_rules,
             preview_route,
+            check_site,
+            cancel_site_check,
             set_settings,
             set_smart,
             check_engine_updates,

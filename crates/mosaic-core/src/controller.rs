@@ -300,6 +300,8 @@ pub struct Controller {
     /// Android: the VPN interface handed over by VpnService for the next TUN connect.
     tun_fd: std::sync::Mutex<Option<i32>>,
     cancel_dns: tokio::sync::Notify,
+    site_check: Mutex<()>,
+    cancel_site_check: tokio::sync::Notify,
     progress: std::sync::Mutex<Progress>,
     health: std::sync::Mutex<Health>,
     /// Nodes used by rules (not the active one): their health while connected.
@@ -707,6 +709,8 @@ impl Controller {
             app_update: std::sync::Mutex::new(None),
             tun_fd: std::sync::Mutex::new(None),
             cancel_dns: tokio::sync::Notify::new(),
+            site_check: Mutex::new(()),
+            cancel_site_check: tokio::sync::Notify::new(),
             progress: std::sync::Mutex::new(Progress::default()),
             health: std::sync::Mutex::new(Health { state: "unknown", ..Default::default() }),
             route_health: std::sync::Mutex::new(HashMap::new()),
@@ -2709,6 +2713,7 @@ impl Controller {
     }
 
     async fn teardown(&self, s: Session) {
+        self.cancel_site_check();
         #[cfg(feature = "native-tun")]
         let native = s.native;
         let hub = s.hub;
@@ -2737,6 +2742,44 @@ impl Controller {
 
     pub fn cancel_pending_dns(&self) {
         self.cancel_dns.notify_waiters();
+    }
+
+    pub fn cancel_site_check(&self) {
+        self.cancel_site_check.notify_waiters();
+    }
+
+    /// Only existing engine ports are eligible. Never change selection, start a
+    /// temporary engine, resolve the site locally or sample Smart Connect latency.
+    pub async fn check_site(&self, request: crate::site_check::Request) -> Result<crate::site_check::Report, String> {
+        use crate::site_check::{domain, probe, Report};
+        let _guard = self.site_check.try_lock().map_err(|_| "busy")?;
+        let cancelled = self.cancel_site_check.notified();
+        let host = domain(&request.host).ok_or("invalid")?;
+        if !(1..=2).contains(&request.nodes.len()) || request.nodes.first() == request.nodes.get(1) {
+            return Err("invalid".into());
+        }
+        let routing = {
+            let g = self.inner.try_lock().map_err(|_| "busy")?;
+            let s = g.session.as_ref().filter(|s| s.started_ms == request.since_ms).ok_or("disconnected")?;
+            hub::current(&s.hub.shared())
+        };
+        let route = routing.preview(&host, 443, None);
+        let dns = request.dns.then_some(routing.remote_dns);
+        let port = |id: &String| routing.upstreams.get(id).map(|u| u.port);
+        let results = tokio::select! {
+            biased;
+            _ = cancelled => return Err("cancelled".into()),
+            results = async {
+                let first = probe(port(&request.nodes[0]), &host, dns);
+                if let Some(other) = request.nodes.get(1) {
+                    let (a, b) = tokio::join!(first, probe(port(other), &host, dns));
+                    vec![a, b]
+                } else {
+                    vec![first.await]
+                }
+            } => results,
+        };
+        Ok(Report { host, route, results })
     }
 
     /// The user disconnects (or quits): the kill switch is lifted as well.

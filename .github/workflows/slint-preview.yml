@@ -9,6 +9,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -18,6 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Linux font and window dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libwayland-dev
       - run: cargo test --locked --release
       - run: cargo build --locked --release
       - name: Package Linux x64
@@ -48,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' app/slint-preview/Cargo.toml)
-          test "$GITHUB_REF_NAME" = "slint-preview-$version"
+          test "${GITHUB_REF_NAME%-r[0-9]*}" = "slint-preview-$version"
           (cd out && sha256sum Mosaic-* > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
             --title "Mosaic $version · Slint UI demo" --notes-file app/slint-preview/README.md out/*

@@ -2,6 +2,18 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.15.0 — Slint desktop beta
+
+- Separate Linux and Windows x64 desktop client with the live Rust controller,
+  software rendering, native tray and lightweight traffic monitoring.
+- Manage servers and subscriptions, preview routing, compare HTTPS results,
+  inspect connections and logs, and configure engines and network protections.
+- Reject stale settings and profile writes in Slint, recheck Smart Connect
+  decisions before switching, and finish background cleanup on normal exit.
+- Uses the same profile and instance guard as Tauri. Quit the other client
+  before switching. See [beta notes](app/slint/README.md) for permissions and limitations.
+  The stable desktop release and Android UI remain on 0.14.0.
+
 ## 0.14.0 — Website diagnostics
 
 - Check up to five HTTPS domains on demand through one or two nodes in an active

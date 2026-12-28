@@ -195,6 +195,8 @@ pub struct EngineVersion {
 
 #[derive(Debug, Serialize)]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub revision: u64,
     /// Mosaic version (kept in sync across all crates and tauri.conf.json).
     pub version: &'static str,
     pub nodes: Vec<NodeView>,
@@ -285,7 +287,17 @@ pub struct RoutePreviewRequest {
     pub final_target: String,
 }
 
+pub struct DesktopStatus {
+    pub revision: u64,
+    pub since: Option<u64>,
+    pub kill: &'static str,
+    pub degraded: bool,
+    pub latency: Option<u32>,
+    pub partial: bool,
+}
+
 pub struct Controller {
+    revision: std::sync::atomic::AtomicU64,
     inner: Mutex<Inner>,
     engine_update: Mutex<()>,
     pub stats: Arc<Stats>,
@@ -701,6 +713,7 @@ impl Controller {
         Self {
             inner: Mutex::new(Inner { state, session: None, latency: HashMap::new(), subscription_requests: HashMap::new() }),
             engine_update: Mutex::new(()),
+            revision: std::sync::atomic::AtomicU64::new(0),
             stats,
             logs,
             close_to_tray,
@@ -794,7 +807,9 @@ impl Controller {
     }
 
     fn save(&self, st: &State) -> Result<(), String> {
-        store::save_state(&self.dir, st).map_err(|e| {
+        store::save_state(&self.dir, st).map(|_| {
+            self.revision.fetch_add(1, Relaxed);
+        }).map_err(|e| {
             let error = format!("Could not save settings: {e}");
             self.logs.error(format!("[settings] {error}"));
             error
@@ -871,6 +886,27 @@ impl Controller {
 
     // ------------------------------------------------------------ queries
 
+    /// Lightweight native UI observation. Skip ticks while a connect or update
+    /// owns the lock. Never copy passwords, subscriptions or the node list here.
+    pub fn desktop_status(&self) -> Option<DesktopStatus> {
+        let g = self.inner.try_lock().ok()?;
+        let health = self.health.lock().unwrap();
+        let since = g.session.as_ref().map(|s| s.started_ms);
+        let kill = match (self.kill_armed.load(Relaxed), since) {
+            (false, _) => "off",
+            (true, Some(_)) => "armed",
+            (true, None) => "blocking",
+        };
+        Some(DesktopStatus {
+            revision: self.revision.load(Relaxed),
+            since,
+            kill,
+            degraded: health.state == "degraded",
+            latency: health.ms,
+            partial: since.is_some() && self.route_health.lock().unwrap().values().any(|entry| entry.state == "down"),
+        })
+    }
+
     pub async fn snapshot(&self) -> Snapshot {
         let mut g = self.inner.lock().await;
         self.check_session(&mut g).await;
@@ -926,6 +962,7 @@ impl Controller {
             .collect();
         let (geoip_file, geosite_file) = geo::file_status();
         Snapshot {
+            revision: self.revision.load(Relaxed),
             version: env!("CARGO_PKG_VERSION"),
             nodes,
             subscriptions: st.subscriptions.clone(),
@@ -1236,12 +1273,19 @@ impl Controller {
 
     /// Manual choice of the active node. Turns Smart Connect off.
     pub async fn select_node(&self, id: &str) -> Result<(), String> {
-        self.select_inner(id, true).await
+        self.select_inner(id, None).await
     }
 
     /// Instant switch: TCP and UDP both follow the routing table, so nothing restarts.
-    async fn select_inner(&self, id: &str, manual: bool) -> Result<(), String> {
+    async fn select_inner(&self, id: &str, smart: Option<(u64, u64)>) -> Result<(), String> {
         let mut g = self.inner.lock().await;
+        let manual = smart.is_none();
+        if let Some((started, revision)) = smart {
+            if !g.state.settings.smart_connect || self.revision.load(Relaxed) != revision
+                || !g.session.as_ref().is_some_and(|s| s.started_ms == started && s.upstreams.contains_key(id)) {
+                return Err("Selection changed during Smart Connect test".into());
+            }
+        }
         let name = g.state.nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()).ok_or("node not found")?;
         let disable_smart = manual && g.state.settings.smart_connect;
         let mut state = g.state.clone();
@@ -1276,7 +1320,11 @@ impl Controller {
     /// Save an edited node. The id stays (rules that send traffic to it keep working); the
     /// share link it came from no longer describes it and is dropped. A running node is
     /// restarted only if something besides its name changed.
-    pub async fn update_node(&self, mut node: Node) -> Result<(), String> {
+    pub async fn update_node(&self, node: Node) -> Result<(), String> {
+        self.update_node_at(node, None).await
+    }
+
+    pub async fn update_node_at(&self, mut node: Node, revision: Option<u64>) -> Result<(), String> {
         node.name = node.name.trim().to_string();
         node.server = node.server.trim().trim_matches(|c| c == '[' || c == ']').to_string();
         if node.server.is_empty() || node.server.contains(char::is_whitespace) {
@@ -1291,6 +1339,9 @@ impl Controller {
         node.effective_engine()?;
         let restart = {
             let mut g = self.inner.lock().await;
+            if revision.is_some_and(|v| v != self.revision.load(Relaxed)) {
+                return Err("Profile changed. Reopen the editor.".into());
+            }
             let old = g.state.nodes.iter().find(|n| n.id == node.id).cloned().ok_or("node not found")?;
             node.source = old.source.clone();
             let same = |a: &Node, b: &Node| {
@@ -1591,12 +1642,22 @@ impl Controller {
     /// Smart Connect and scheduled subscription refresh. Run once per process,
     /// e.g. `tokio::spawn(ctl.clone().run_background())`.
     pub async fn run_background(self: Arc<Self>) {
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        self.run_background_until(stopped).await;
+    }
+
+    /// Exit between operations. Dropping a reconnect halfway through can leave
+    /// a system proxy or an engine without its owning session.
+    pub async fn run_background_until(self: Arc<Self>, mut stopped: tokio::sync::oneshot::Receiver<()>) {
         let mut tick: u64 = 0;
         let mut fails = 0u32;
         let mut last_full: Option<Instant> = None;
         let mut sub_attempts: HashMap<String, Instant> = HashMap::new();
         loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::select! {
+                _ = &mut stopped => return,
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
             tick += 1;
             let settings = {
                 let mut g = self.inner.lock().await;
@@ -1609,6 +1670,7 @@ impl Controller {
                 let max_age = settings.sub_update_hours as u64 * 3600 * 1000;
                 let subs: Vec<Subscription> = self.inner.lock().await.state.subscriptions.clone();
                 for sub in subs {
+                    if stopped.try_recv().is_ok() { return; }
                     let stale = now_ms().saturating_sub(sub.updated_ms) > max_age;
                     let recently_tried = sub_attempts.get(&sub.url).map_or(false, |t| t.elapsed() < Duration::from_secs(3600));
                     if stale && !recently_tried {
@@ -1621,12 +1683,14 @@ impl Controller {
                 }
             }
 
+            if stopped.try_recv().is_ok() { return; }
             // Mosaic updates: 30 s after start, then daily.
             // Android: new versions come as an APK, not through the in-app installer.
             if settings.check_updates && !cfg!(target_os = "android") && (tick == 3 || tick % 8640 == 0) {
                 self.check_app_update().await;
             }
 
+            if stopped.try_recv().is_ok() { return; }
             if settings.smart_connect {
                 let kicked = self.smart_kick.swap(false, Relaxed);
                 if kicked {
@@ -1819,11 +1883,11 @@ impl Controller {
     }
 
     async fn smart_tick(&self, settings: &Settings, tick: u64, fails: &mut u32, last_full: &mut Option<Instant>) {
-        let (upstreams, selected) = {
+        let (upstreams, selected, started, revision) = {
             let g = self.inner.lock().await;
             match g.session.as_ref() {
-                Some(s) => (s.upstreams.clone(), g.state.selected.clone()),
-                None => return,
+                Some(s) if g.state.settings.smart_connect => (s.upstreams.clone(), g.state.selected.clone(), s.started_ms, self.revision.load(Relaxed)),
+                _ => return,
             }
         };
         if upstreams.is_empty() {
@@ -1867,8 +1931,14 @@ impl Controller {
             }
         }
         let now = now_ms();
-        {
+        let revision = {
             let mut g = self.inner.lock().await;
+            if !g.state.settings.smart_connect || g.state.selected != selected
+                || self.revision.load(Relaxed) != revision
+                || g.session.as_ref().map(|s| s.started_ms) != Some(started) {
+                *last_full = None;
+                return;
+            }
             for (id, r) in &results {
                 let l = match r {
                     Ok((ms, rtt)) => Latency { ms: Some(*ms), rtt: *rtt, error: None, at_ms: now },
@@ -1876,7 +1946,8 @@ impl Controller {
                 };
                 g.latency.insert(id.clone(), l);
             }
-        }
+            self.revision.fetch_add(1, Relaxed).wrapping_add(1)
+        };
         let best = results.iter().filter_map(|(id, r)| r.as_ref().ok().map(|(ms, _)| (id.clone(), *ms))).min_by_key(|(_, ms)| *ms);
         let Some((best_id, best_ms)) = best else {
             self.logs.push("[smart] no node answered the test");
@@ -1893,7 +1964,7 @@ impl Controller {
         };
         if switch && selected.as_deref() != Some(best_id.as_str()) {
             let name = upstreams.get(&best_id).map(|u| u.name.clone()).unwrap_or_default();
-            match self.select_inner(&best_id, false).await {
+            match self.select_inner(&best_id, Some((started, revision))).await {
                 Ok(()) => {
                     self.logs.push(format!("[smart] switched to {name} ({best_ms} ms)"));
                     self.set_health("ok", Some(best_ms), None);
@@ -1904,7 +1975,11 @@ impl Controller {
         }
     }
 
-    pub async fn set_settings(&self, mut new: Settings) -> Result<(), String> {
+    pub async fn set_settings(&self, new: Settings) -> Result<(), String> {
+        self.set_settings_at(new, None).await
+    }
+
+    pub async fn set_settings_at(&self, mut new: Settings, revision: Option<u64>) -> Result<(), String> {
         new.test_url = normalize_test_url(&new.test_url)?.to_owned();
         if new.allow_lan && !hub::valid_lan_password(&new.lan_password) {
             return Err("LAN proxy access requires a password of 12–255 printable ASCII characters".into());
@@ -1915,6 +1990,9 @@ impl Controller {
         let mut autostart_err = None;
         let restart = {
             let mut g = self.inner.lock().await;
+            if revision.is_some_and(|v| v != self.revision.load(Relaxed)) {
+                return Err("Settings changed. Review the current values and retry.".into());
+            }
             let old = g.state.settings.clone();
             let mut autostart_exe = None;
             if old.autostart != new.autostart {
@@ -2693,6 +2771,7 @@ impl Controller {
                 } else { true }
             });
             if !failed.is_empty() {
+                self.revision.fetch_add(1, Relaxed);
                 // Keep the tunnel up: missing upstreams are blocked by Routing::via.
                 s.upstreams.retain(|_, u| !failed.contains(&u.engine));
                 s.hub.update(routing_for(&g.state, s));
@@ -2933,7 +3012,18 @@ mod tests {
     async fn bundled_engines_isolate_invalid_outbounds() {
         let home = PathBuf::from(std::env::var_os("MOSAIC_HOME").unwrap());
         assert!(!home.exists(), "use a fresh test directory");
-        let ctl = Controller::load();
+        let ctl = Arc::new(Controller::load());
+        let initial = ctl.snapshot().await;
+        assert_eq!(ctl.desktop_status().unwrap().revision, initial.revision);
+        assert!(ctl.desktop_status().unwrap().since.is_none());
+        ctl.set_smart(!initial.settings.smart_connect).await.unwrap();
+        assert!(ctl.set_settings_at(initial.settings.clone(), Some(initial.revision)).await.is_err());
+        assert_ne!(ctl.settings().await.smart_connect, initial.settings.smart_connect);
+        assert!(ctl.select_inner("stale", Some((0, initial.revision))).await.is_err());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ctl.clone().run_background_until(stopped)).await.unwrap();
+        ctl.set_smart(initial.settings.smart_connect).await.unwrap();
         let good = links::parse_link("trojan://demo@203.0.113.8:443?security=tls&sni=example.org").unwrap();
         let bad = links::parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.7:443?security=reality&pbk=invalid&sni=example.org").unwrap();
         let socks = links::parse_link("socks://127.0.0.1:1080").unwrap();

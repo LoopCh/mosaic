@@ -1,0 +1,290 @@
+import { Shell, Action, Label, Panel } from "common.slint";
+import { LineEdit, ComboBox, CheckBox, ListView } from "std-widgets.slint";
+
+export struct MonitorRow {
+    title: string,
+    status: string,
+    detail: string,
+    extra: string,
+    tone: int,
+}
+
+export global MonitorState {
+    in-out property <string> session;
+    in-out property <[string]> ids;
+    in-out property <[string]> nodes;
+    in-out property <[string]> comparisons;
+    in-out property <int> first;
+    in-out property <int> second;
+    in-out property <string> hosts;
+    in-out property <bool> dns: true;
+    in-out property <bool> checking;
+    in-out property <int> run;
+    in-out property <string> progress;
+    in-out property <[MonitorRow]> results;
+    in-out property <string> redacted;
+    callback start();
+    callback next(int, int);
+    callback cancel();
+    public function reset-check() {
+        MonitorState.results = [];
+        MonitorState.redacted = "";
+        MonitorState.progress = "";
+    }
+
+    in-out property <string> data-dir;
+    in-out property <string> export-message;
+    in-out property <bool> saving;
+    in-out property <bool> verbose;
+    in-out property <string> settings-json;
+    in-out property <string> log-query;
+    in-out property <int> level;
+    in-out property <int> source;
+    in-out property <[string]> sources;
+    in-out property <bool> paused;
+    in-out property <string> sequence;
+    in-out property <[MonitorRow]> history;
+    in-out property <[MonitorRow]> entries;
+    callback filter();
+    callback log-text() -> string;
+    callback export-report();
+    callback toggle-verbose();
+
+    in-out property <string> query;
+    in-out property <bool> active-only;
+    in-out property <int> sort;
+    in-out property <int> active;
+    in-out property <[MonitorRow]> connections;
+}
+
+component Hint inherits Label {
+    color: #a7aec6;
+    font-size: 13px;
+}
+
+component Clipboard inherits TextInput {
+    visible: false;
+    read-only: true;
+    public function put(value: string) {
+        self.text = value;
+        self.select-all();
+        self.copy();
+        self.text = "";
+    }
+}
+
+component Journal inherits Panel {
+    in property <[MonitorRow]> rows;
+    in property <string> empty;
+    in property <bool> logs;
+    if root.rows.length == 0: Hint {
+        text: root.empty;
+        horizontal-alignment: center;
+    }
+    ListView {
+        x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px;
+        for item in root.rows: Rectangle {
+            height: content.preferred-height + 16px;
+            Rectangle { y: parent.height - 1px; height: 1px; background: #292d40; }
+            content := VerticalLayout {
+                x: 6px; y: 8px; width: parent.width - 12px;
+                height: self.preferred-height; spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label {
+                        horizontal-stretch: 1; min-width: 0px;
+                        text: item.title; font-size: root.logs ? 13px : 15px; font-weight: 600;
+                    }
+                    Hint {
+                        text: item.status; font-weight: 600;
+                        color: item.tone == 3 ? #ff8e9f : item.tone == 2 ? #f3c379
+                            : item.tone == 1 ? #57dfb7 : #a7aec6;
+                    }
+                }
+                Text {
+                    text: item.detail; font-size: 13px; color: #c3c9df;
+                    wrap: word-wrap; min-width: 0px;
+                }
+                if item.extra != "": Text {
+                    text: item.extra; font-size: 13px; color: #a7aec6;
+                    wrap: word-wrap; min-width: 0px;
+                }
+            }
+        }
+    }
+}
+
+export component SiteCheck inherits Rectangle {
+    private property <bool> ready: !Shell.busy && !MonitorState.checking;
+    private property <bool> can-start: ready && MonitorState.session != "" && MonitorState.ids.length > 0;
+    clipper := Clipboard {}
+    VerticalLayout {
+        spacing: 9px;
+        Text {
+            text: Shell.ru
+                ? "До 5 доменов через пробел. HTTPS GET / без cookies и переходов. Проверка обходит правила, включая блокировки."
+                : "Up to 5 domains separated by spaces. HTTPS GET / without cookies or redirects. Checks bypass routing rules, including blocks.";
+            color: #c3c9df; font-size: 14px; wrap: word-wrap; min-width: 0px;
+        }
+        HorizontalLayout {
+            spacing: 8px; height: 42px;
+            LineEdit {
+                horizontal-stretch: 1; min-width: 0px;
+                placeholder-text: "example.com  https://example.org";
+                enabled: root.ready; text <=> MonitorState.hosts;
+                edited => { MonitorState.reset-check(); }
+                accepted => { if root.can-start { MonitorState.start(); } }
+            }
+            Action {
+                width: 106px; enabled: root.ready;
+                caption: Shell.ru ? "Очистить" : "Clear";
+                activated => { MonitorState.hosts = ""; MonitorState.reset-check(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px; height: 38px;
+            ComboBox {
+                accessible-label: Shell.ru ? "Проверить через" : "Test via";
+                min-width: 0px; horizontal-stretch: 1;
+                enabled: root.ready && MonitorState.nodes.length > 0;
+                model: MonitorState.nodes; current-index <=> MonitorState.first;
+                selected => {
+                    if MonitorState.second == MonitorState.first + 1 { MonitorState.second = 0; }
+                    MonitorState.reset-check();
+                }
+            }
+            ComboBox {
+                accessible-label: Shell.ru ? "Сравнить с" : "Compare with";
+                min-width: 0px; horizontal-stretch: 1;
+                enabled: root.ready && MonitorState.nodes.length > 1;
+                model: MonitorState.comparisons; current-index <=> MonitorState.second;
+                selected => {
+                    if MonitorState.second == MonitorState.first + 1 { MonitorState.second = 0; }
+                    MonitorState.reset-check();
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 42px; spacing: 8px;
+            CheckBox {
+                text: Shell.ru ? "Удалённый DNS через каждый узел" : "Remote DNS through each node";
+                enabled: root.ready; checked <=> MonitorState.dns;
+                toggled => { MonitorState.reset-check(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Action {
+                width: 126px; primary: !MonitorState.checking;
+                enabled: root.can-start || MonitorState.checking;
+                caption: MonitorState.checking ? (Shell.ru ? "Стоп" : "Stop") : (Shell.ru ? "Проверить" : "Check");
+                activated => { if MonitorState.checking { MonitorState.cancel(); } else { MonitorState.start(); } }
+            }
+        }
+        HorizontalLayout {
+            height: MonitorState.redacted == "" ? 22px : 42px; spacing: 8px;
+            Hint {
+                horizontal-stretch: 1; min-width: 0px;
+                text: MonitorState.session == "" ? (Shell.ru ? "Сначала подключитесь к серверу." : "Connect to a server first.")
+                    : MonitorState.progress;
+                color: #b69aff;
+            }
+            if MonitorState.redacted != "": Action {
+                width: 224px;
+                caption: Shell.ru ? "Копировать без имён" : "Copy without names";
+                activated => { clipper.put(MonitorState.redacted); }
+            }
+        }
+        Journal {
+            vertical-stretch: 1; rows: MonitorState.results;
+            empty: Shell.ru ? "Результаты проверки HTTPS" : "HTTPS check results";
+        }
+    }
+}
+
+export component Logs inherits Rectangle {
+    clipper := Clipboard {}
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 40px; spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1; min-width: 0px; text <=> MonitorState.log-query;
+                placeholder-text: Shell.ru ? "Поиск по журналу" : "Search logs";
+                edited => { MonitorState.filter(); }
+            }
+            ComboBox {
+                width: 142px; model: MonitorState.sources; current-index <=> MonitorState.source;
+                selected => { MonitorState.filter(); }
+            }
+            ComboBox {
+                width: 150px; model: Shell.ru ? ["Все уровни", "Предупр. +", "Ошибки"] : ["All levels", "Warnings +", "Errors"];
+                current-index <=> MonitorState.level; selected => { MonitorState.filter(); }
+            }
+        }
+        HorizontalLayout {
+            height: 42px; spacing: 8px;
+            Action {
+                selected: MonitorState.verbose; enabled: !Shell.busy;
+                caption: Shell.ru ? "Подробный лог" : "Verbose log";
+                activated => { MonitorState.toggle-verbose(); }
+            }
+            Action {
+                selected: MonitorState.paused;
+                caption: MonitorState.paused ? (Shell.ru ? "Продолжить" : "Resume") : (Shell.ru ? "Пауза" : "Pause");
+                activated => { MonitorState.paused = !MonitorState.paused; }
+            }
+            Action {
+                enabled: MonitorState.entries.length > 0;
+                caption: Shell.ru ? "Копировать сводку" : "Copy summary";
+                activated => { clipper.put(MonitorState.log-text()); }
+            }
+            Action {
+                primary: true; enabled: !Shell.busy && !MonitorState.saving;
+                caption: Shell.ru ? "Сохранить отчёт" : "Save diagnostics";
+                activated => { MonitorState.export-report(); }
+            }
+        }
+        if MonitorState.export-message != "": Text {
+            text: MonitorState.export-message; wrap: char-wrap; min-width: 0px;
+            color: #b69aff; font-size: 13px;
+        }
+        Hint {
+            text: (Shell.ru ? "Записи · новые сверху · UTC     " : "Entries · newest first · UTC     ")
+                + MonitorState.entries.length + " / " + MonitorState.history.length;
+        }
+        Journal {
+            vertical-stretch: 1; logs: true; rows: MonitorState.entries;
+            empty: Shell.ru ? "Нет записей" : "No matching entries";
+        }
+    }
+}
+
+export component Connections inherits Rectangle {
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 42px; spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1; min-width: 0px; text <=> MonitorState.query;
+                placeholder-text: Shell.ru ? "Адрес, приложение, правило" : "Host, application, rule";
+            }
+            ComboBox {
+                width: 155px; current-index <=> MonitorState.sort;
+                model: Shell.ru ? ["Новые сверху", "По загрузке", "По отдаче", "По адресу"]
+                    : ["Newest first", "Download", "Upload", "Host"];
+            }
+        }
+        HorizontalLayout {
+            height: 32px;
+            CheckBox { text: Shell.ru ? "Только активные" : "Active only"; checked <=> MonitorState.active-only; }
+            Hint {
+                horizontal-alignment: right;
+                text: (Shell.ru ? "Активно: " : "Active: ") + MonitorState.active
+                    + (Shell.ru ? "    Показано: " : "    Shown: ") + MonitorState.connections.length;
+            }
+        }
+        Journal {
+            vertical-stretch: 1; rows: MonitorState.connections;
+            empty: Shell.ru ? "Нет соединений" : "No matching connections";
+        }
+    }
+}

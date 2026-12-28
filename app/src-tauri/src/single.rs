@@ -43,6 +43,9 @@ mod imp {
     pub fn acquire() -> Option<Guard> {
         unsafe {
             let m = CreateMutexW(std::ptr::null(), 0, wide(MUTEX).as_ptr());
+            if m == 0 {
+                return None;
+            }
             let already = GetLastError() == ERROR_ALREADY_EXISTS;
             if already {
                 let e = OpenEventW(EVENT_MODIFY_STATE, 0, wide(EVENT).as_ptr());
@@ -80,7 +83,7 @@ mod imp {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
-    pub struct Guard(Option<UnixListener>);
+    pub struct Guard(UnixListener);
 
     fn socket_path() -> PathBuf {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -91,20 +94,34 @@ mod imp {
 
     pub fn acquire() -> Option<Guard> {
         let path = socket_path();
-        if let Ok(mut s) = UnixStream::connect(&path) {
-            let _ = s.write_all(b"show");
-            return None;
+        // Serialize stale-socket recovery. Never unlink a socket another
+        // launcher has just bound. Keep the socket protocol compatible with
+        // previous releases that don't take this startup lock.
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        let lock = std::fs::OpenOptions::new().create(true).read(true).write(true)
+            .truncate(false).mode(0o600).open(path.with_extension("lock")).ok()?;
+        lock.try_lock().ok()?;
+        match UnixStream::connect(&path) {
+            Ok(mut s) => {
+                let _ = s.write_all(b"show");
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                use std::os::unix::fs::FileTypeExt;
+                if !path.symlink_metadata().ok()?.file_type().is_socket() {
+                    return None;
+                }
+                std::fs::remove_file(&path).ok()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-        // Stale socket from a crashed run.
-        let _ = std::fs::remove_file(&path);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        Some(Guard(UnixListener::bind(&path).ok()))
+        Some(Guard(UnixListener::bind(&path).ok()?))
     }
 
     pub fn listen(guard: Guard, on_show: impl Fn() + Send + 'static) {
-        let Some(listener) = guard.0 else { return };
+        let listener = guard.0;
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if conn.is_ok() {

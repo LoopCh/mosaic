@@ -1,0 +1,75 @@
+export global Shell {
+    in-out property <bool> ru: true;
+    in-out property <bool> busy;
+    in-out property <bool> quitting;
+    in-out property <string> revision;
+    in-out property <int> port;
+    in-out property <string> page: "home";
+    in-out property <string> message;
+    in-out property <bool> error;
+    in-out property <bool> connected;
+    in-out property <bool> blocked;
+    in-out property <bool> smart;
+    in-out property <bool> tray;
+    in-out property <bool> degraded;
+    in-out property <string> node;
+    in-out property <string> mode;
+    in-out property <string> status;
+    in-out property <string> details;
+    in-out property <string> up;
+    in-out property <string> down;
+    in-out property <string> upload-rate;
+    in-out property <string> download-rate;
+    in-out property <[float]> traffic;
+    in-out property <string> count;
+    in-out property <string> progress;
+    in-out property <bool> cancellable;
+    in-out property <string> xray;
+    in-out property <string> singbox;
+    in-out property <string> versions;
+    in-out property <bool> updatable;
+    in-out property <bool> updated;
+    in-out property <bool> confirm-quit;
+    callback command(string);
+}
+
+export component Label inherits Text {
+    color: #eeeef7;
+    font-size: 15px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Action inherits Rectangle {
+    in property <string> caption;
+    in property <bool> enabled: true;
+    opacity: enabled ? 1 : 0.48;
+    in property <bool> primary;
+    in property <bool> selected;
+    callback activated();
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { if root.enabled { root.activated(); } }
+    forward-focus: focus;
+    min-height: 36px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: focus.has-focus ? #b7aaff : #ffffff12;
+    background: touch.pressed ? #493782 : primary ? (touch.has-hover ? #8b70ff : #704ff0)
+        : selected ? #352966 : touch.has-hover ? #2a2d42 : #1c2031;
+    Label { text: root.caption; horizontal-alignment: center; font-weight: 600; }
+    focus := FocusScope { enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { if root.enabled { root.activated(); } return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { if root.enabled { root.activated(); } } }
+}
+
+export component Panel inherits Rectangle {
+    background: #161928;
+    border-radius: 18px;
+    border-width: 1px;
+    border-color: #292d40;
+}

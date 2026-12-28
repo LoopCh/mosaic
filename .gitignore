@@ -1,5 +1,6 @@
 /target
 /app/slint-preview/target
+/app/slint/target
 /engines
 /dist
 app/src-tauri/gen

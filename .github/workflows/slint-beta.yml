@@ -1,0 +1,123 @@
+name: Slint desktop beta
+
+on:
+  push:
+    tags: ["slint-beta-0.15.0", "slint-beta-0.15.0-r[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check standalone package and tag
+        shell: bash
+        working-directory: app/slint
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              package = tomllib.load(manifest)["package"]
+          tag = "slint-beta-" + package["version"]
+          if package["name"] != "mosaic-slint" or not re.fullmatch(re.escape(tag) + r"(-r[0-9]+)?", os.environ["GITHUB_REF_NAME"]):
+              raise SystemExit("Expected mosaic-slint and a tag matching its version")
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux software renderer, window and tray dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - name: Test and build desktop with its own lockfile
+        shell: bash
+        working-directory: app/slint
+        run: |
+          cargo test --locked --release
+          cargo build --locked --release --bin mosaic-slint
+      - name: Build Linux helper in the separate root workspace
+        if: runner.os == 'Linux'
+        run: cargo build --release -p mosaic-tun-helper
+      # Use the exact engine set already shipped and tested with core 0.14.0.
+      - name: Verify Linux engine bundle
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.14.0 -p Mosaic_0.14.0_amd64.deb -O base.deb
+          echo '99409d0c2f5a3f2164f7f9e430ed0657686a14d7dbad50f2a17ac226eb3d9b50  base.deb' | sha256sum -c -
+          dpkg-deb -x base.deb base
+          cp -a base/usr/lib/Mosaic/engines .
+      - name: Verify Windows engine bundle and Wintun
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.14.0 -p Mosaic_0.14.0_x64-portable.zip -O base.zip
+          if ((Get-FileHash base.zip -Algorithm SHA256).Hash -ne '8fbdd4a333c28c00b49ca8d6c9fdd3bef5ed2ab10947c7ee9ec83a41dddba0c2') { throw 'Unexpected engine archive' }
+          Expand-Archive base.zip base
+          Copy-Item base/Mosaic/engines engines -Recurse
+      - name: Stage portable desktop
+        shell: bash
+        run: |
+          ext=''
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ext=.exe
+            test -s engines/wintun.dll
+          fi
+          for file in "xray$ext" "sing-box$ext" geoip.dat geosite.dat; do
+            test -s "engines/$file"
+          done
+          mkdir -p dist/Mosaic-Slint out
+          cp "app/slint/target/release/mosaic-slint$ext" app/slint/README.md LICENSE dist/Mosaic-Slint/
+          cp -R engines dist/Mosaic-Slint/
+      - name: Package Linux x64
+        if: runner.os == 'Linux'
+        run: |
+          # Mirror the trusted system path inside the archive only. No capabilities or installer.
+          install -Dm755 target/release/mosaic-tun-helper \
+            dist/Mosaic-Slint/usr/local/libexec/mosaic/mosaic-tun-helper
+          tar -czf out/Mosaic-Slint-Beta-linux-x64.tar.gz -C dist Mosaic-Slint
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/Mosaic-Slint -DestinationPath out/Mosaic-Slint-Beta-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slint-beta-${{ runner.os }}
+          path: out/Mosaic-Slint-Beta-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: slint-beta-*
+          merge-multiple: true
+          path: out
+      - name: Publish desktop prerelease
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archives=(Mosaic-Slint-Beta-linux-x64.tar.gz Mosaic-Slint-Beta-windows-x64.zip)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+            --title "Mosaic ${GITHUB_REF_NAME#slint-beta-} · Slint desktop beta" \
+            --notes-file ../app/slint/README.md "${archives[@]}" SHA256SUMS

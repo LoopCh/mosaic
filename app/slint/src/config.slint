@@ -1,0 +1,340 @@
+import { ComboBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
+import { Shell, Action, Label, Panel } from "common.slint";
+
+export struct ConfigRule {
+    kind: int, value: string, target: int, active: bool,
+}
+
+export struct ConfigOption {
+    key: string, title: string, russian: string,
+    original: string, value: string, toggle: bool,
+    keys: [string], english: [string], localized: [string], choice: int,
+}
+
+export global ConfigState {
+    in-out property <[ConfigRule]> rules;
+    in-out property <[string]> target-ids;
+    in-out property <[string]> targets;
+    in-out property <[string]> targets-ru;
+    in-out property <int> fallback;
+    in-out property <bool> rules-dirty;
+    in-out property <bool> show-profile;
+    in-out property <string> profile;
+    in-out property <string> profile-status;
+    callback export-profile() -> bool;
+    callback load-profile();
+    in-out property <string> host;
+    in-out property <string> port: "443";
+    in-out property <string> application;
+    in-out property <string> result;
+    in-out property <int> matched: -1;
+    in-out property <[ConfigOption]> options;
+    in-out property <string> settings-json;
+    in-out property <bool> settings-dirty;
+    in-out property <string> problem;
+    callback edit-list(int, int);
+    callback reset-rules();
+    callback save-rules();
+    callback preview();
+    callback reset-settings();
+    callback save-settings();
+
+    public function clear-result() {
+        result = "";
+        matched = -1;
+    }
+    public function rules-edited() {
+        rules-dirty = true;
+        profile-status = "";
+        clear-result();
+    }
+    public function options-edited() {
+        settings-dirty = true;
+        problem = "";
+    }
+}
+
+// Keep recycled list editors in sync after a move, reset or snapshot.
+component Pick inherits ComboBox {
+    in property <int> position;
+    current-index: position;
+    changed position => { self.current-index = self.position; }
+    min-width: 0px;
+    enabled: !Shell.busy;
+}
+
+component Input inherits LineEdit {
+    min-width: 0px;
+    enabled: !Shell.busy;
+}
+
+component Field inherits Input {
+    in property <string> content;
+    text: content;
+    changed content => { if self.text != self.content { self.text = self.content; } }
+}
+
+component SmallAction inherits Action {
+    min-height: 32px;
+    enabled: !Shell.busy;
+}
+
+export component Rules inherits Rectangle {
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    property <[string]> destinations: Shell.ru ? ConfigState.targets-ru : ConfigState.targets;
+    property <[string]> kinds: Shell.ru
+        ? ["Домен", "Суффикс", "Подстрока", "IP / CIDR", "Порт", "GeoIP", "GeoSite", "Процесс"]
+        : ["Domain", "Suffix", "Keyword", "IP / CIDR", "Port", "GeoIP", "GeoSite", "Process"];
+    property <[string]> examples: ["www.example.org", "example.org, local", "video", "10.0.0.0/8",
+                                  "80, 443, 8000-8100", "us, de", "category-ads-all", "firefox.exe"];
+    VerticalLayout {
+        spacing: 9px;
+        HorizontalLayout {
+            spacing: 7px; height: 40px;
+            Label { width: 110px; font-size: 14px; text: Shell.ru ? "По умолчанию" : "Default route"; }
+            Pick {
+                model: root.destinations; position: ConfigState.fallback;
+                horizontal-stretch: 1;
+                selected => {
+                    ConfigState.fallback = self.current-index;
+                    ConfigState.rules-edited();
+                }
+            }
+            SmallAction {
+                width: 112px; caption: Shell.ru ? "+ Правило" : "+ Add rule";
+                enabled: !Shell.busy && ConfigState.targets.length > 0;
+                activated => {
+                    ConfigState.edit-list(-1, 0);
+                    list.content-y = 0px;
+                }
+            }
+            SmallAction {
+                width: 88px; caption: Shell.ru ? "Отмена" : "Revert";
+                enabled: !Shell.busy && ConfigState.rules-dirty;
+                activated => { ConfigState.reset-rules(); }
+            }
+            SmallAction {
+                width: 112px; caption: Shell.ru ? "Сохранить" : "Save rules";
+                primary: true; enabled: !Shell.busy && ConfigState.rules-dirty;
+                activated => { ConfigState.show-profile = false; ConfigState.save-rules(); }
+            }
+        }
+        HorizontalLayout {
+            height: 34px; spacing: 6px;
+            Label {
+                horizontal-stretch: 1; font-size: 13px; color: #a7aec6;
+                text: Shell.ru ? "Первое совпадение сверху. Значения через запятую."
+                               : "First match wins. Separate values with commas.";
+            }
+            SmallAction {
+                width: 140px; selected: ConfigState.show-profile;
+                caption: self.selected ? (Shell.ru ? "К проверке" : "Back to preview")
+                                       : (Shell.ru ? "Профиль JSON" : "JSON profile");
+                activated => { ConfigState.show-profile = !ConfigState.show-profile; }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if ConfigState.rules.length == 0: Label {
+                text: Shell.ru ? "Все подключения идут по маршруту по умолчанию" : "All connections use the default route";
+                horizontal-alignment: center; color: #a7aec6;
+            }
+            list := ListView {
+                for rule[i] in ConfigState.rules: Rectangle {
+                    height: 98px;
+                    Panel {
+                        height: 92px;
+                        border-color: ConfigState.matched == i ? #57dfb7 : #292d40;
+                        VerticalLayout {
+                            padding: 9px; spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 7px;
+                                Label { width: 36px; text: "#" + (i + 1); color: #b69aff; }
+                                Pick {
+                                    width: 148px; model: root.kinds; position: rule.kind;
+                                    selected => { rule.kind = self.current-index; ConfigState.rules-edited(); }
+                                }
+                                Field {
+                                    horizontal-stretch: 1; content: rule.value;
+                                    placeholder-text: root.examples[rule.kind];
+                                    edited(v) => { rule.value = v; ConfigState.rules-edited(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 7px;
+                                SmallAction {
+                                    width: 78px; selected: rule.active;
+                                    caption: rule.active ? (Shell.ru ? "Вкл" : "On") : (Shell.ru ? "Выкл" : "Off");
+                                    activated => { rule.active = !rule.active; ConfigState.rules-edited(); }
+                                }
+                                Pick {
+                                    model: root.destinations; position: rule.target;
+                                    horizontal-stretch: 1;
+                                    selected => { rule.target = self.current-index; ConfigState.rules-edited(); }
+                                }
+                                SmallAction {
+                                    width: 42px; caption: "↑"; enabled: !Shell.busy && i > 0;
+                                    activated => { ConfigState.edit-list(i, -1); }
+                                }
+                                SmallAction {
+                                    width: 42px; caption: "↓"; enabled: !Shell.busy && i + 1 < ConfigState.rules.length;
+                                    activated => { ConfigState.edit-list(i, 1); }
+                                }
+                                SmallAction {
+                                    width: 96px; caption: Shell.ru ? "Удалить" : "Remove";
+                                    activated => { ConfigState.edit-list(i, 0); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ConfigState.show-profile: Panel {
+            height: 172px;
+            VerticalLayout {
+                spacing: 6px; padding: 10px;
+                field := TextEdit {
+                    enabled: !Shell.busy;
+                    text <=> ConfigState.profile;
+                    placeholder-text: "mosaic-routing · JSON v1";
+                    font-size: 13px;
+                    edited => { ConfigState.profile-status = ""; }
+                }
+                HorizontalLayout {
+                    spacing: 6px; height: 34px;
+                    SmallAction {
+                        caption: Shell.ru ? "Копировать правила" : "Copy draft";
+                        horizontal-stretch: 2;
+                        activated => {
+                            if ConfigState.export-profile() {
+                                field.focus();
+                                field.select-all();
+                                field.copy();
+                            }
+                        }
+                    }
+                    SmallAction {
+                        width: 118px; caption: Shell.ru ? "Вставить" : "Paste";
+                        activated => { field.focus(); field.select-all(); field.paste(); }
+                    }
+                    SmallAction {
+                        horizontal-stretch: 2;
+                        caption: Shell.ru ? "Заменить черновик" : "Replace draft";
+                        enabled: !Shell.busy && ConfigState.profile != "" && ConfigState.targets.length > 0;
+                        activated => { ConfigState.load-profile(); list.content-y = 0px; }
+                    }
+                }
+                Label {
+                    height: 19px; font-size: 13px; color: #c1c6df;
+                    text: ConfigState.profile-status != "" ? ConfigState.profile-status :
+                        (Shell.ru ? "Проверьте правила и маршрут по умолчанию перед сохранением."
+                                  : "Review the rules and default route before saving.");
+                }
+            }
+        }
+        if !ConfigState.show-profile: Panel {
+            height: 94px;
+            VerticalLayout {
+                padding: 11px; spacing: 6px;
+                HorizontalLayout {
+                    height: 36px; spacing: 6px;
+                    Input {
+                        horizontal-stretch: 2; text <=> ConfigState.host;
+                        placeholder-text: Shell.ru ? "Домен или IP" : "Domain or IP";
+                        edited => { ConfigState.clear-result(); }
+                    }
+                    Input {
+                        width: 82px; text <=> ConfigState.port;
+                        placeholder-text: Shell.ru ? "Порт" : "Port";
+                        edited => { ConfigState.clear-result(); }
+                    }
+                    Input {
+                        horizontal-stretch: 1; text <=> ConfigState.application;
+                        placeholder-text: Shell.ru ? "Процесс" : "Process";
+                        edited => { ConfigState.clear-result(); }
+                    }
+                    SmallAction {
+                        width: 116px; caption: Shell.ru ? "Проверить" : "Preview";
+                        enabled: !Shell.busy && ConfigState.host != "" && ConfigState.targets.length > 0;
+                        activated => { ConfigState.preview(); }
+                    }
+                }
+                Label {
+                    font-size: 13px; color: ConfigState.matched >= 0 ? #57dfb7 : #c1c6df;
+                    text: ConfigState.result != "" ? ConfigState.result :
+                        (Shell.ru ? "Проверка текущих правил без сохранения. Процесс необязателен."
+                                  : "Preview these rules before saving. Process name is optional.");
+                }
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 40px; spacing: 8px;
+            Label {
+                horizontal-stretch: 1; font-size: 14px;
+                color: ConfigState.problem != "" ? #ff9aab : #a7aec6;
+                text: ConfigState.problem != "" ? ConfigState.problem :
+                    (Shell.ru ? "Возможно переподключение" : "Saving may reconnect the VPN");
+            }
+            SmallAction {
+                width: 96px; caption: Shell.ru ? "Отмена" : "Revert";
+                enabled: !Shell.busy && ConfigState.settings-dirty;
+                activated => { ConfigState.reset-settings(); }
+            }
+            SmallAction {
+                width: 120px; primary: true; caption: Shell.ru ? "Сохранить" : "Save";
+                enabled: !Shell.busy && ConfigState.settings-dirty;
+                activated => { ConfigState.save-settings(); }
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for opt in ConfigState.options: Rectangle {
+                height: 60px;
+                Panel {
+                    height: 54px; border-radius: 12px;
+                    border-color: opt.value != opt.original ? #8068dc : #292d40;
+                    HorizontalLayout {
+                        padding: 10px; spacing: 10px;
+                        Label {
+                            text: opt.key == "close_to_tray" && !Shell.tray
+                                ? (Shell.ru ? "Сворачивать в трей (недоступен)" : "Close to tray (unavailable)")
+                                : (Shell.ru ? opt.russian : opt.title);
+                            font-size: 14px; horizontal-stretch: 1;
+                        }
+                        if opt.toggle: SmallAction {
+                            width: 96px; selected: opt.value == "true";
+                            enabled: !Shell.busy && (opt.key != "close_to_tray" || Shell.tray);
+                            caption: self.selected ? (Shell.ru ? "Вкл" : "On") : (Shell.ru ? "Выкл" : "Off");
+                            activated => {
+                                opt.value = self.selected ? "false" : "true";
+                                ConfigState.options-edited();
+                            }
+                        }
+                        if opt.keys.length > 0: Pick {
+                            width: parent.width * 0.45;
+                            model: Shell.ru ? opt.localized : opt.english; position: opt.choice;
+                            selected => {
+                                opt.choice = self.current-index;
+                                opt.value = opt.keys[self.current-index];
+                                ConfigState.options-edited();
+                            }
+                        }
+                        if !opt.toggle && opt.keys.length == 0: Field {
+                            width: parent.width * 0.45; content: opt.value;
+                            input-type: opt.key == "lan_password" ? InputType.password : InputType.text;
+                            edited(v) => { opt.value = v; ConfigState.options-edited(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "mosaic-slint"
+version = "0.15.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+# Independent dependency graph: the stable desktop, core and APK don't pull in Slint.
+[workspace]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-18", "accessibility"] }
+mosaic-core = { path = "../../crates/mosaic-core", features = ["native-tun"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+serde_json = "1"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.29", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.4"
+
+[profile.release]
+strip = true

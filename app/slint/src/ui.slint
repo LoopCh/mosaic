@@ -1,0 +1,170 @@
+import { Shell, Action, Label, Panel } from "common.slint";
+export { Shell }
+import { Nodes, NodesState, ServerRow, SubscriptionRow } from "nodes.slint";
+import { Rules, SettingsPage, ConfigState, ConfigRule, ConfigOption } from "config.slint";
+import { SiteCheck, Logs, Connections, MonitorState, MonitorRow } from "monitor.slint";
+export { NodesState, ConfigState, MonitorState, ServerRow, SubscriptionRow, ConfigRule, ConfigOption, MonitorRow }
+
+component Nav inherits Action {
+    in property <string> target;
+    selected: Shell.page == target;
+    activated => { Shell.page = target; }
+}
+component Metric inherits Panel {
+    in property <string> caption;
+    in property <string> rate;
+    in property <string> value;
+    in property <color> accent;
+    VerticalLayout {
+        padding: 14px;
+        HorizontalLayout {
+            Label { text: root.caption; color: #a7aec6; font-size: 14px; }
+            Label { text: root.rate; color: root.accent; horizontal-alignment: right; font-size: 13px; }
+        }
+        Label { text: root.value; color: root.accent; font-weight: 700; font-size: 20px; }
+    }
+}
+component Mode inherits Action {
+    in property <string> mode;
+    selected: Shell.mode == mode;
+    enabled: !Shell.busy && !Shell.connected;
+    activated => { Shell.command(mode); }
+}
+component Home inherits VerticalLayout {
+    spacing: 14px;
+    Panel {
+        vertical-stretch: 1;
+        background: @linear-gradient(125deg, #221e40, #141929);
+        if Shell.connected: Rectangle {
+            x: 18px; width: parent.width - 36px; y: parent.height - 44px; height: 32px;
+            for value[i] in Shell.traffic: Rectangle {
+                x: i * (parent.width / 60);
+                width: parent.width / 60 - 2px; height: max(1px, value * parent.height);
+                y: parent.height - self.height;
+                background: #9281ff70; border-radius: 2px;
+            }
+        }
+        VerticalLayout {
+            padding: 16px; spacing: 12px; alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 76px; height: 76px; border-radius: 38px; border-width: 3px;
+                    border-color: Shell.blocked || Shell.degraded ? #ffc279 : Shell.connected ? #47e0b5 : #947bff;
+                    background: Shell.connected ? #183834 : #312855;
+                    Label { text: Shell.mode == "tun" ? "TUN" : Shell.mode == "proxy" ? "SOCKS" : "SYS"; font-weight: 700; horizontal-alignment: center; }
+                }
+            }
+            Label { text: Shell.status; horizontal-alignment: center; font-size: 24px; font-weight: 700; }
+            Label { text: Shell.details; horizontal-alignment: center; color: #b6bbd2; font-size: 14px; }
+            HorizontalLayout {
+                alignment: center; spacing: 8px;
+                Action { width: 210px; height: 44px; primary: !Shell.connected; enabled: !Shell.busy;
+                    caption: Shell.connected ? (Shell.ru ? "Отключить" : "Disconnect") : Shell.node == "" ? (Shell.ru ? "Добавить сервер" : "Add server") : (Shell.ru ? "Подключить" : "Connect");
+                    activated => {
+                        if !Shell.connected && Shell.node == "" { Shell.page = "nodes"; }
+                        else { Shell.command(Shell.connected ? "disconnect" : "connect"); }
+                    }
+                }
+                if Shell.blocked: Action { width: 200px; enabled: !Shell.busy; caption: Shell.ru ? "Снять блокировку" : "Release kill switch"; activated => { Shell.command("release_kill_switch"); } }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 46px; spacing: 10px;
+        Action { horizontal-stretch: 1; caption: Shell.node == "" ? (Shell.ru ? "Выбрать сервер" : "Choose server") : Shell.node + "   ›"; activated => { Shell.page = "nodes"; } }
+        Action { width: 174px; enabled: !Shell.busy; selected: Shell.smart; caption: "Smart Connect  " + (Shell.smart ? "✓" : "–"); activated => { Shell.command("smart"); } }
+    }
+    HorizontalLayout {
+        height: 40px; spacing: 10px;
+        Mode { mode: "system_proxy"; caption: Shell.ru ? "Системный прокси" : "System proxy"; }
+        Mode { mode: "proxy"; caption: Shell.ru ? "Локальный прокси" : "Local proxy"; }
+        Mode { mode: "tun"; caption: "TUN"; }
+    }
+    HorizontalLayout {
+        height: 90px; spacing: 12px;
+        Metric { caption: Shell.ru ? "Получено" : "Received"; rate: Shell.download-rate; value: Shell.down; accent: #61ccff; }
+        Metric { caption: Shell.ru ? "Отправлено" : "Sent"; rate: Shell.upload-rate; value: Shell.up; accent: #b69aff; }
+        Metric { caption: Shell.ru ? "Соединения" : "Connections"; value: Shell.count; accent: #57dfb7; }
+    }
+}
+component Engines inherits VerticalLayout {
+    spacing: 12px;
+    property <string> pending;
+    for kind in ["xray", "singbox"]: Panel {
+        height: 86px;
+        HorizontalLayout {
+            padding: 16px; spacing: 12px;
+            Label { text: kind == "xray" ? Shell.xray : Shell.singbox; horizontal-stretch: 1; }
+            if Shell.updatable: Action { width: 150px; enabled: !Shell.busy; caption: Shell.ru ? "Обновить" : "Update"; activated => { root.pending = kind; } }
+        }
+    }
+    HorizontalLayout { height: 40px; spacing: 12px;
+        Action { caption: Shell.ru ? "Версии" : "Versions"; enabled: !Shell.busy; activated => { Shell.command("engine_versions"); } }
+        Action { caption: Shell.ru ? "Проверить обновления" : "Check for updates"; enabled: !Shell.busy; activated => { Shell.command("check_engine_updates"); } }
+        if Shell.updated: Action { caption: Shell.ru ? "Вернуть встроенные" : "Use bundled"; enabled: !Shell.busy; activated => { root.pending = "reset_engines"; } }
+    }
+    if root.pending != "": HorizontalLayout { height: 48px; spacing: 8px;
+        Label { text: root.pending + (Shell.ru ? ": возможен перезапуск VPN" : ": VPN may restart"); horizontal-stretch: 1; }
+        Action { width: 120px; primary: true; caption: Shell.ru ? "Продолжить" : "Continue"; enabled: !Shell.busy; activated => { Shell.command(root.pending); root.pending = ""; } }
+        Action { width: 100px; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { root.pending = ""; } }
+    }
+    Label { text: Shell.versions; wrap: word-wrap; }
+    Rectangle { vertical-stretch: 1; }
+}
+export component Dashboard inherits Window {
+    title: "Mosaic · Slint 0.15.0 Beta";
+    background: #0e101a;
+    preferred-width: 1180px; preferred-height: 760px;
+    min-width: 960px; min-height: 650px;
+    HorizontalLayout {
+        Rectangle {
+            width: 196px; background: #121521;
+            VerticalLayout {
+                padding: 16px; spacing: 8px;
+                HorizontalLayout {
+                    height: 64px; spacing: 12px;
+                    Rectangle { width: 32px;
+                        for c[i] in [#8567ff, #4bc7fb, #42dfb1, #ff85bc]: Rectangle {
+                            x: Math.mod(i, 2) * 17px; y: 16px + floor(i / 2) * 17px;
+                            width: 14px; height: 14px; border-radius: 4px; background: c;
+                        }
+                    }
+                    Label { text: "Mosaic"; font-size: 23px; font-weight: 700; }
+                }
+                Nav { target: "home"; caption: Shell.ru ? "Главная" : "Overview"; }
+                Nav { target: "nodes"; caption: Shell.ru ? "Серверы" : "Servers"; }
+                Nav { target: "rules"; caption: Shell.ru ? "Правила" : "Rules"; }
+                Nav { target: "conns"; caption: Shell.ru ? "Соединения" : "Connections"; }
+                Nav { target: "check"; caption: Shell.ru ? "Проверка сайта" : "Site check"; }
+                Nav { target: "engines"; caption: Shell.ru ? "Движки" : "Engines"; }
+                Nav { target: "logs"; caption: Shell.ru ? "Журнал" : "Logs"; }
+                Nav { target: "settings"; caption: Shell.ru ? "Настройки" : "Settings"; }
+                Rectangle { vertical-stretch: 1; }
+                Label { text: Shell.status; color: Shell.degraded || Shell.blocked ? #ffc279 : Shell.connected ? #47e0b5 : #b6bbd2; horizontal-alignment: center; font-size: 13px; }
+                Action { caption: Shell.ru ? "Выход" : "Quit"; activated => { Shell.confirm-quit = true; } }
+                Label { text: "Slint   /   0.15.0 beta"; color: #9097b3; horizontal-alignment: center; font-size: 13px; }
+            }
+        }
+        VerticalLayout {
+            padding: 22px; spacing: 14px;
+            if Shell.page == "home": Home {}
+            if Shell.page == "nodes": Nodes {}
+            if Shell.page == "settings": SettingsPage {}
+            if Shell.page == "rules": Rules {}
+            if Shell.page == "check": SiteCheck {}
+            if Shell.page == "logs": Logs {}
+            if Shell.page == "conns": Connections {}
+            if Shell.page == "engines": Engines {}
+            if Shell.confirm-quit: HorizontalLayout { height: 54px; spacing: 8px;
+                Label { horizontal-stretch: 1; text: Shell.ru ? "Выйти, отключить VPN и снять блокировку?" : "Quit, disconnect and release the kill switch?"; wrap: word-wrap; }
+                Action { width: 100px; caption: Shell.ru ? "Выйти" : "Quit"; activated => { Shell.command("quit"); } }
+                Action { width: 110px; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { Shell.confirm-quit = false; } }
+            }
+            HorizontalLayout { height: 46px; spacing: 10px;
+                Label { horizontal-stretch: 1; wrap: word-wrap; text: Shell.busy ? Shell.progress : Shell.message; font-size: 14px; color: Shell.error && !Shell.busy ? #ff9aab : #bac1da; }
+                if Shell.cancellable && Shell.busy: Action { width: 104px; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { Shell.command("cancel"); } }
+            }
+        }
+    }
+}

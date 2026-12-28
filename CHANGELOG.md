@@ -2,6 +2,13 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.15.2 — Slint desktop beta
+
+- Remove Smart Connect from Slint. An unavailable server no longer triggers
+  automatic selection of a different server, even with an older profile.
+- Keep manual latency checks, startup auto-connect and the shared preference
+  for clients that still support Smart Connect.
+
 ## 0.15.1 — Slint desktop beta
 
 - Restore the four-colour Mosaic connection control, with progress tied to

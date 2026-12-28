@@ -16,7 +16,6 @@ export global NodesState {
     in property <[ServerRow]> servers;
     in property <[SubscriptionRow]> subscriptions;
     in property <int> total;
-    in property <bool> smart;
     in-out property <string> query;
     callback search(string);
     callback server-action(string, string);
@@ -392,10 +391,6 @@ export component Nodes inherits Rectangle {
                     caption: Shell.ru ? "Тест всех" : "Test all";
                     activated => { NodesState.server-action("test-all", ""); }
                 }
-            }
-            if NodesState.smart: Label {
-                height: 22px; color: #f3c379; font-size: 13px;
-                text: Shell.ru ? "Выбор сервера вручную отключает Smart Connect." : "Selecting a server turns off Smart Connect.";
             }
             if NodesState.servers.length == 0: Label {
                 horizontal-alignment: center; vertical-stretch: 1; color: #b6bbd2;

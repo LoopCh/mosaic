@@ -38,7 +38,7 @@ component Engines inherits VerticalLayout {
     Rectangle { vertical-stretch: 1; }
 }
 export component Dashboard inherits Window {
-    title: "Mosaic · Slint 0.15.1 Beta";
+    title: "Mosaic · Slint 0.15.2 Beta";
     icon: @image-url("../../src-tauri/icons/128x128.png");
     background: #0d0f18;
     preferred-width: 1180px; preferred-height: 760px;
@@ -79,7 +79,7 @@ export component Dashboard inherits Window {
                 Rectangle { vertical-stretch: 1; }
                 Rectangle { height: 1px; background: #292e42; }
                 Action { height: 42px; nav: true; glyph: @image-url("icons/exit.svg"); caption: Shell.ru ? "Выход" : "Quit"; activated => { Shell.confirm-quit = true; } }
-                Label { height: 26px; text: "    Slint   ·   0.15.1 beta"; color: #919ab5; font-size: 13px; }
+                Label { height: 26px; text: "    Slint   ·   0.15.2 beta"; color: #919ab5; font-size: 13px; }
             }
         }
         VerticalLayout {

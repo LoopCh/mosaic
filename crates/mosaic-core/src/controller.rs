@@ -304,6 +304,7 @@ pub struct Controller {
     pub logs: Arc<LogBuf>,
     /// Mirrors `settings.close_to_tray` for the window event handler.
     pub close_to_tray: AtomicBool,
+    manual_only: bool,
     /// Ask the background loop for an immediate Smart Connect test.
     smart_kick: AtomicBool,
     /// Ask the background loop to check the active node at the next tick.
@@ -717,6 +718,7 @@ impl Controller {
             stats,
             logs,
             close_to_tray,
+            manual_only: false,
             smart_kick: AtomicBool::new(true),
             check_kick: AtomicBool::new(false),
             app_update: std::sync::Mutex::new(None),
@@ -1281,13 +1283,13 @@ impl Controller {
         let mut g = self.inner.lock().await;
         let manual = smart.is_none();
         if let Some((started, revision)) = smart {
-            if !g.state.settings.smart_connect || self.revision.load(Relaxed) != revision
+            if !self.smart_enabled(&g.state.settings) || self.revision.load(Relaxed) != revision
                 || !g.session.as_ref().is_some_and(|s| s.started_ms == started && s.upstreams.contains_key(id)) {
                 return Err("Selection changed during Smart Connect test".into());
             }
         }
         let name = g.state.nodes.iter().find(|n| n.id == id).map(|n| n.name.clone()).ok_or("node not found")?;
-        let disable_smart = manual && g.state.settings.smart_connect;
+        let disable_smart = manual && self.smart_enabled(&g.state.settings);
         let mut state = g.state.clone();
         if disable_smart {
             state.settings.smart_connect = false;
@@ -1476,8 +1478,20 @@ impl Controller {
         Ok(())
     }
 
+    /// Disable automatic selection for this client without overwriting the
+    /// preference in the shared profile used by other frontends.
+    pub fn manual_selection_only(mut self) -> Self {
+        self.manual_only = true;
+        self
+    }
+
+    fn smart_enabled(&self, settings: &Settings) -> bool {
+        !self.manual_only && settings.smart_connect
+    }
+
     /// Turn Smart Connect on or off (on: re-test right away).
     pub async fn set_smart(&self, on: bool) -> Result<(), String> {
+        if self.manual_only { return Err("Manual selection only".into()); }
         let mut g = self.inner.lock().await;
         let mut state = g.state.clone();
         state.settings.smart_connect = on;
@@ -1691,7 +1705,7 @@ impl Controller {
             }
 
             if stopped.try_recv().is_ok() { return; }
-            if settings.smart_connect {
+            if self.smart_enabled(&settings) {
                 let kicked = self.smart_kick.swap(false, Relaxed);
                 if kicked {
                     last_full = None;
@@ -1886,7 +1900,7 @@ impl Controller {
         let (upstreams, selected, started, revision) = {
             let g = self.inner.lock().await;
             match g.session.as_ref() {
-                Some(s) if g.state.settings.smart_connect => (s.upstreams.clone(), g.state.selected.clone(), s.started_ms, self.revision.load(Relaxed)),
+                Some(s) if self.smart_enabled(&g.state.settings) => (s.upstreams.clone(), g.state.selected.clone(), s.started_ms, self.revision.load(Relaxed)),
                 _ => return,
             }
         };
@@ -1933,7 +1947,7 @@ impl Controller {
         let now = now_ms();
         let revision = {
             let mut g = self.inner.lock().await;
-            if !g.state.settings.smart_connect || g.state.selected != selected
+            if !self.smart_enabled(&g.state.settings) || g.state.selected != selected
                 || self.revision.load(Relaxed) != revision
                 || g.session.as_ref().map(|s| s.started_ms) != Some(started) {
                 *last_full = None;
@@ -2222,7 +2236,7 @@ impl Controller {
             Err(e) => e,
         };
         self.logs.push(format!("[check] {name} is not responding: {err}"));
-        if !st.settings.smart_connect {
+        if !self.smart_enabled(&st.settings) {
             return Err(format!("[node-down] {name} :: {err}"));
         }
         self.step("check", Some("*".into()));
@@ -2350,7 +2364,7 @@ impl Controller {
             };
             self.logs.push(format!(
                 "[hub] session: mode {:?} · node {node} · kill switch {ks} · WebRTC protection {} · DNS leak protection {} · \
-                 block QUIC {} · LAN {} · final → {} · direct DNS {} · remote DNS {} · rules {} on · smart connect {} · verbose log{}{tailscale}",
+                 block QUIC {} · LAN {} · final → {} · direct DNS {} · remote DNS {} · rules {} on{} · verbose log{}{tailscale}",
                 settings.mode,
                 on_off(settings.webrtc_protection),
                 on_off(settings.dns_leak_protection),
@@ -2360,7 +2374,7 @@ impl Controller {
                 settings.direct_dns,
                 settings.remote_dns,
                 st.rules.iter().filter(|r| r.enabled).count(),
-                on_off(settings.smart_connect),
+                if self.manual_only { String::new() } else { format!(" · smart connect {}", on_off(settings.smart_connect)) },
                 on_off(settings.verbose_log),
             ));
         }
@@ -3023,7 +3037,13 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), ctl.clone().run_background_until(stopped)).await.unwrap();
-        ctl.set_smart(initial.settings.smart_connect).await.unwrap();
+        ctl.set_smart(true).await.unwrap();
+        assert!(ctl.smart_enabled(&ctl.settings().await));
+        let ctl = Arc::try_unwrap(ctl).ok().unwrap().manual_selection_only();
+        assert!(!ctl.smart_enabled(&ctl.settings().await));
+        assert!(ctl.set_smart(true).await.is_err());
+        assert!(ctl.settings().await.smart_connect);
+        let ctl = Arc::new(ctl);
         let good = links::parse_link("trojan://demo@203.0.113.8:443?security=tls&sni=example.org").unwrap();
         let bad = links::parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.7:443?security=reality&pbk=invalid&sni=example.org").unwrap();
         let socks = links::parse_link("socks://127.0.0.1:1080").unwrap();

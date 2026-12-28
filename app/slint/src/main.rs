@@ -120,7 +120,6 @@ fn refresh(ui: &Dashboard, s: &Snapshot) {
         )
         .into(),
     );
-    sh.set_smart(s.settings.smart_connect);
     sh.set_connected(s.status.connected);
     sh.set_blocked(s.status.kill_switch == "blocking");
     sh.set_mode(
@@ -380,7 +379,7 @@ impl Bridge {
                                 } else {
                                     format!("Added: {a} · Updated: {u} · Warnings: {errors}")
                                 }
-                            } else if matches!(cmd, "startup" | "connect" | "disconnect" | "mode" | "set_smart") {
+                            } else if matches!(cmd, "startup" | "connect" | "disconnect" | "mode") {
                                 String::new()
                             } else {
                                 text(ru, "Готово", "Done").to_string()
@@ -425,7 +424,6 @@ impl Bridge {
             "connect" => self.send("connect", json!({})),
             "disconnect" => self.send("disconnect", json!({})),
             "release_kill_switch" => self.send("release_kill_switch", json!({})),
-            "smart" => self.send("set_smart", json!({"on":!sh.get_smart()})),
             "system_proxy" | "proxy" | "tun" if !sh.get_connected() => {
                 self.send("mode", json!(cmd))
             }
@@ -486,7 +484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let _guard = rt.enter();
-    let ctl = Arc::new(Controller::load());
+    let ctl = Arc::new(Controller::load().manual_selection_only());
     let initial = rt.block_on(ctl.snapshot());
     let bridge = Bridge {
         ui: ui.as_weak(),

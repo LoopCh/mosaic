@@ -1,4 +1,4 @@
-import { Shell, Action, Label, Panel, Toggle } from "common.slint";
+import { Shell, Action, Label, Panel } from "common.slint";
 import { Avatar } from "flags.slint";
 
 component Mosaic inherits Rectangle {
@@ -110,13 +110,13 @@ export component Home inherits VerticalLayout {
             }
             Panel {
                 VerticalLayout {
-                    padding: 14px; spacing: 8px; alignment: space-between;
+                    padding: 16px; spacing: 16px; alignment: center;
                     HorizontalLayout {
                         spacing: 7px; height: 22px;
                         Image { width: 18px; source: @image-url("icons/shield.svg"); colorize: #a595ff; }
                         Label { text: Shell.ru ? "Режим подключения" : "Connection mode"; font-weight: 600; }
                     }
-                    if root.height > 520px: Label {
+                    Label {
                         color: #a7aec6; font-size: 13px; wrap: word-wrap;
                         text: Shell.connected ? (Shell.ru ? "Для смены режима отключите VPN." : "Disconnect to change mode.")
                             : Shell.mode == "proxy" ? (Shell.ru ? "Укажите адрес прокси в приложениях." : "Set the proxy address in your apps.")
@@ -128,16 +128,6 @@ export component Home inherits VerticalLayout {
                         Mode { mode: "system_proxy"; compact: true; caption: Shell.ru ? "Системный" : "System proxy"; }
                         Mode { mode: "proxy"; compact: true; caption: Shell.ru ? "Локальный" : "Local proxy"; }
                         Mode { mode: "tun"; width: 54px; compact: true; caption: "TUN"; }
-                    }
-                    Rectangle { height: 1px; background: #292e42; }
-                    HorizontalLayout { spacing: 7px;
-                        Image { width: 18px; source: @image-url("icons/smart.svg"); colorize: #a595ff; }
-                        Label { text: "Smart Connect"; horizontal-stretch: 1; }
-                        Toggle { accessible-label: "Smart Connect"; checked: Shell.smart; enabled: !Shell.busy; toggled => { Shell.command("smart"); } }
-                    }
-                    if root.height > 560px: Label {
-                        color: #a7aec6; font-size: 13px; wrap: word-wrap;
-                        text: Shell.ru ? "Автовыбор самого быстрого доступного сервера." : "Automatically select the fastest available server.";
                     }
                 }
             }

@@ -381,7 +381,6 @@ pub(crate) fn country(name: &str) -> String {
 pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     let state = ui.global::<NodesState>();
     state.set_total(snap.nodes.len() as i32);
-    state.set_smart(snap.settings.smart_connect);
     let mut counts = HashMap::new();
     let mut rows = Vec::with_capacity(snap.nodes.len());
     for view in &snap.nodes {

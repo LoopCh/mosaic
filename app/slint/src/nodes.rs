@@ -295,13 +295,34 @@ fn replace<T: Clone + PartialEq + 'static>(
 fn filter(ui: &Dashboard, rows: &[ServerRow], query: &str) {
     let state = ui.global::<NodesState>();
     let query = query.trim().to_lowercase();
+    let (query, country_filter) = match flag(&query) {
+        Some((emoji, code)) => (query.replace(emoji, " "), Some(code)),
+        None => (query, None),
+    };
+    let query = query.trim();
     let visible = rows
         .iter()
         .filter(|row| {
-            query.is_empty()
-                || [&row.name, &row.summary, &row.engine, &row.effective]
-                    .iter()
-                    .any(|field| field.to_lowercase().contains(&query))
+            if country_filter
+                .as_deref()
+                .is_some_and(|code| row.code != code)
+            {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            let fields = format!(
+                "{} {} {} {} {} {}",
+                row.name,
+                row.summary,
+                row.engine,
+                row.effective,
+                row.code,
+                if row.engine == "auto" { "авто" } else { "" }
+            )
+            .to_lowercase();
+            query.split_whitespace().all(|term| fields.contains(term))
         })
         .cloned()
         .collect();
@@ -323,6 +344,40 @@ fn display_name<'a>(name: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
+// Only adjacent regional indicators count. A host, city or plain letters
+// in a profile name are not evidence of its location.
+fn flag(name: &str) -> Option<(&str, String)> {
+    const ISO: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
+        BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
+        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ \
+        EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY \
+        HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ \
+        LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
+        NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA \
+        RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
+        TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+    let mut chars = name.char_indices();
+    while let Some((start, first)) = chars.next() {
+        if !matches!(first, '🇦'..='🇿') {
+            continue;
+        }
+        if let Some((end, second @ '🇦'..='🇿')) = chars.next() {
+            let letter = |c: char| char::from(b'A' + (c as u32 - '🇦' as u32) as u8);
+            let code = String::from_iter([letter(first), letter(second)]);
+            if ISO.split_ascii_whitespace().any(|iso| iso == code) {
+                return Some((&name[start..end + second.len_utf8()], code));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn country(name: &str) -> String {
+    flag(display_name(name, ""))
+        .map(|(_, code)| code)
+        .unwrap_or_default()
+}
+
 pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     let state = ui.global::<NodesState>();
     state.set_total(snap.nodes.len() as i32);
@@ -335,9 +390,13 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
             *counts.entry(source).or_insert(0) += 1;
         }
         let latency = view.latency.as_ref().and_then(|l| l.rtt.or(l.ms));
+        let name = display_name(&node.name, "");
+        let (emoji, code) = flag(name).unwrap_or_default();
+        let title = name.replacen(emoji, "", 1);
         rows.push(ServerRow {
             id: node.id.as_str().into(),
-            name: display_name(&node.name, &view.summary).into(),
+            name: display_name(&title, &view.summary).into(),
+            code: code.into(),
             summary: view.summary.as_str().into(),
             active: snap.selected.as_ref() == Some(&node.id),
             engine: match node.engine {
@@ -354,6 +413,7 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
             xray: view.supported.contains(&EngineKind::Xray),
             singbox: view.supported.contains(&EngineKind::Singbox),
             latency: latency.map_or(-1, |ms| ms.min(i32::MAX as u32) as i32),
+            rtt: view.latency.as_ref().is_some_and(|l| l.rtt.is_some()),
             failed: view.latency.is_some() && latency.is_none(),
         });
     }
@@ -408,6 +468,21 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
 mod tests {
     use super::*;
     use mosaic_core::model::{Protocol, Transport};
+
+    #[test]
+    fn country_uses_only_explicit_flags_in_visible_names() {
+        assert_eq!(country("Paris 🇫🇷"), "FR");
+        assert_eq!(country("🇿🇼 Test"), "ZW");
+        for name in [
+            "DE Berlin",
+            "server.us",
+            "🇦 🇹",
+            "🇿🇿",
+            "https://example.org/🇺🇸",
+        ] {
+            assert_eq!(country(name), "");
+        }
+    }
 
     fn profile() -> Node {
         Node {

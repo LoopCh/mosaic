@@ -20,7 +20,14 @@ export global Shell {
     in-out property <string> down;
     in-out property <string> upload-rate;
     in-out property <string> download-rate;
-    in-out property <[float]> traffic;
+    in-out property <image> traffic;
+    in-out property <image> sent;
+    in-out property <string> country;
+    in-out property <string> protocol;
+    in-out property <bool> connecting;
+    in-out property <bool> shown;
+    in-out property <int> lit;
+    out property <color> tint: blocked ? #ff8598 : degraded ? #ffc279 : connected ? #44d9ad : #a49abf;
     in-out property <string> count;
     in-out property <string> progress;
     in-out property <bool> cancellable;
@@ -31,6 +38,12 @@ export global Shell {
     in-out property <bool> updated;
     in-out property <bool> confirm-quit;
     callback command(string);
+    public function connect-button() {
+        if !self.busy {
+            if !self.connected && self.node == "" { self.page = "nodes"; }
+            else { self.command(self.connected ? "disconnect" : "connect"); }
+        }
+    }
 }
 
 export component Label inherits Text {
@@ -51,13 +64,32 @@ export component Action inherits Rectangle {
     accessible-label: caption;
     accessible-action-default => { if root.enabled { root.activated(); } }
     forward-focus: focus;
-    min-height: 36px;
+    in property <image> glyph;
+    in property <bool> compact;
+    in property <bool> danger;
+    in property <bool> nav;
+    min-height: 32px;
     border-radius: 11px;
     border-width: 1px;
-    border-color: focus.has-focus ? #b7aaff : #ffffff12;
-    background: touch.pressed ? #493782 : primary ? (touch.has-hover ? #8b70ff : #704ff0)
-        : selected ? #352966 : touch.has-hover ? #2a2d42 : #1c2031;
-    Label { text: root.caption; horizontal-alignment: center; font-weight: 600; }
+    border-color: focus.has-focus ? #b7aaff : selected ? #967eff52 : danger ? #ff85984a : nav ? transparent : #ffffff12;
+    background: touch.pressed ? #493782 : danger ? (touch.has-hover ? #582b40 : #351f32)
+        : primary ? (touch.has-hover ? #896dff : #704ff0)
+        : selected ? #302658 : touch.has-hover ? #292d43 : nav ? transparent : #202437;
+    animate background { duration: 115ms; }
+    property <color> ink: danger ? #ff96a7 : selected && !primary ? #c5b6ff : nav && !touch.has-hover ? #acb4ca : #f4f3ff;
+    HorizontalLayout {
+        padding-left: root.nav ? 14px : 4px; padding-right: 4px;
+        spacing: root.nav ? 12px : 6px;
+        alignment: root.nav ? start : center;
+        if root.glyph.width > 0: Image {
+            source: root.glyph; colorize: root.ink; width: root.nav ? 19px : 17px;
+            image-fit: contain;
+        }
+        if root.caption != "": Label {
+            text: root.caption; color: root.ink; min-width: 0px;
+            font-size: root.compact ? 13px : 14px; font-weight: root.nav && !root.selected ? 500 : 600;
+        }
+    }
     focus := FocusScope { enabled: root.enabled;
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " { if root.enabled { root.activated(); } return accept; }
@@ -67,9 +99,35 @@ export component Action inherits Rectangle {
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { if root.enabled { root.activated(); } } }
 }
 
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+    width: 40px; height: 24px; border-radius: 12px;
+    background: checked ? #805fff : #40465d;
+    border-width: 1px; border-color: keys.has-focus || tap.has-hover ? #c2b6ff : transparent;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: switch; accessible-checked: checked;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    forward-focus: keys;
+    Rectangle {
+        x: root.checked ? 20px : 4px; y: 4px; width: 16px; height: 16px;
+        border-radius: 8px; background: white;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.toggled(); return accept; }
+            return reject;
+        }
+    }
+    tap := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
+}
+
 export component Panel inherits Rectangle {
-    background: #161928;
+    background: #151826;
     border-radius: 18px;
     border-width: 1px;
-    border-color: #292d40;
+    border-color: #292e42;
 }

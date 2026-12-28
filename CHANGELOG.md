@@ -2,6 +2,14 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.15.1 — Slint desktop beta
+
+- Restore the four-colour Mosaic connection control, with progress tied to
+  connection stages and separate download and upload charts.
+- Refresh the sidebar, server cards, rules, settings, diagnostics and logs.
+  Flag badges use only information already present in server names.
+- Keep the VPN controller, profile format and stable release unchanged.
+
 ## 0.15.0 — Slint desktop beta
 
 - Separate Linux and Windows x64 desktop client with the live Rust controller,

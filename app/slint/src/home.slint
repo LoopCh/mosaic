@@ -1,0 +1,156 @@
+import { Shell, Action, Label, Panel, Toggle } from "common.slint";
+import { Avatar } from "flags.slint";
+
+component Mosaic inherits Rectangle {
+    property <length> unit: self.width / 22;
+    property <[int]> order: [2,8,12,6,10,0,4,14,15,5,1,11,7,13,9,3];
+    property <[color]> palette: [#9475ff,#7859fa,#55ceff,#39b6fb,
+        #7756ee,#a089ff,#309de7,#64daff,#3de0b0,#2cba93,#f980bb,#db5ca7,
+        #21b995,#5ae5bc,#e663ab,#ffa1cc];
+    background: tap.has-hover ? #302957 : #191931;
+    border-color: Shell.blocked || Shell.degraded ? Shell.tint : tap.has-hover ? #ae98ff : #625296;
+    border-width: 1px; border-radius: 4 * unit;
+    for shade[i] in root.palette: Rectangle {
+        property <bool> lit: Shell.connecting ? root.order[i] < Shell.lit : Shell.connected;
+        property <float> wave: Shell.shown && Shell.connecting && !self.lit
+            ? (1 + sin(360deg * (mod(animation-tick(), 1200ms) / 1200ms) - root.order[i] * 22deg)) / 2 : 0;
+        property <length> side: root.unit * (tap.pressed ? 3.5 : lit || tap.has-hover ? 4.25 : 3.9 + wave * 0.3);
+        x: (3.5 + mod(i, 4) * 5) * root.unit - self.width / 2;
+        y: (3.5 + floor(i / 4) * 5) * root.unit - self.height / 2;
+        width: side; height: side; border-radius: root.unit * 1.15;
+        background: shade;
+        opacity: lit || tap.has-hover ? 1 : 0.65 + wave * 0.35;
+        animate side { duration: 180ms; easing: ease-out; }
+        animate opacity { duration: 150ms; }
+    }
+    tap := TouchArea { enabled: !Shell.busy; mouse-cursor: pointer; clicked => { Shell.connect-button(); } }
+}
+
+component Metric inherits Panel {
+    in property <bool> upload;
+    property <color> accent: upload ? #b297ff : #54c9ff;
+    VerticalLayout {
+        padding: 16px; spacing: 5px;
+        HorizontalLayout {
+            height: 22px; spacing: 7px;
+            Image { width: 18px; source: root.upload ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); colorize: root.accent; }
+            Label { horizontal-stretch: 1; text: root.upload ? (Shell.ru ? "Отправлено" : "Sent") : (Shell.ru ? "Получено" : "Received"); color: #b6bed6; font-size: 14px; }
+            Label { text: root.upload ? Shell.up : Shell.down; color: #a4acc7; font-size: 13px; }
+        }
+        Label { height: 28px; text: self.rate == "" ? "0 B/s" : self.rate;
+            property <string> rate: root.upload ? Shell.upload-rate : Shell.download-rate;
+            font-size: 21px; font-weight: 700; color: root.accent; }
+        Rectangle {
+            vertical-stretch: 1;
+            for i in 3: Rectangle { y: i * (parent.height - 1px) / 2; height: 1px; background: #ffffff0e; }
+            Image { x: 0px; source: root.upload ? Shell.sent : Shell.traffic; image-fit: fill; width: 100%; height: 100%; }
+            Rectangle { y: parent.height - 2px; height: 2px; background: root.accent.with-alpha(0.35); }
+        }
+    }
+}
+
+component Mode inherits Action {
+    in property <string> mode;
+    selected: Shell.mode == mode;
+    enabled: !Shell.busy && !Shell.connected;
+    opacity: self.enabled || self.selected ? 1 : 0.55;
+    activated => { Shell.command(mode); }
+}
+
+export component Home inherits VerticalLayout {
+    spacing: 14px;
+    HorizontalLayout {
+        vertical-stretch: 1; spacing: 14px;
+        Panel {
+            horizontal-stretch: 1;
+            background: @radial-gradient(circle, #352960 0%, #211e3d 56%, #151826 100%);
+            VerticalLayout {
+                x: 0px; width: 100%; height: 100%; alignment: center; spacing: parent.height > 405px ? 16px : 9px;
+                HorizontalLayout {
+                    alignment: center;
+                    Mosaic { width: min(182px, max(98px, root.height * 0.75 - 234px)); height: self.width; }
+                }
+                Label { text: Shell.connecting ? Shell.progress : Shell.status; font-size: 23px; font-weight: 700; horizontal-alignment: center; color: Shell.degraded || Shell.blocked ? Shell.tint : #f5f4ff; }
+                Label { text: Shell.details; color: #b6bed6; horizontal-alignment: center; font-size: 13px; }
+                HorizontalLayout {
+                  alignment: center;
+                  Action {
+                    width: 214px; height: 44px; border-radius: 22px;
+                    primary: !Shell.connected; enabled: !Shell.busy; danger: Shell.connected;
+                    glyph: @image-url("icons/power.svg");
+                    caption: Shell.connected ? (Shell.ru ? "Отключить" : "Disconnect") : Shell.node == "" ? (Shell.ru ? "Добавить сервер" : "Add server") : (Shell.ru ? "Подключить" : "Connect");
+                    activated => { Shell.connect-button(); }
+                  }
+                }
+                if Shell.blocked: HorizontalLayout {
+                    alignment: center;
+                    Action { width: 214px; enabled: !Shell.busy; caption: Shell.ru ? "Снять блокировку" : "Release kill switch"; activated => { Shell.command("release_kill_switch"); } }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 12px; width: 43.5%;
+            Panel {
+                VerticalLayout {
+                    padding: 16px; spacing: 10px;
+                    Label { text: Shell.ru ? "Сервер" : "Server"; color: #a9b2cb; font-size: 14px; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Avatar { code: Shell.country; }
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 3px;
+                            Label { text: Shell.node == "" ? (Shell.ru ? "Выбрать сервер" : "Choose server") : Shell.node; min-width: 0px; font-weight: 700; font-size: 16px; }
+                            if Shell.protocol != "": Label { text: Shell.protocol; color: #a7aec6; font-size: 13px; }
+                        }
+                        Image { width: 18px; source: @image-url("icons/right.svg"); colorize: #ad9aff; }
+                    }
+                }
+                border-color: choose.has-hover ? #8873ed : #292e42;
+                choose := TouchArea { mouse-cursor: pointer; clicked => { Shell.page = "nodes"; } }
+            }
+            Panel {
+                VerticalLayout {
+                    padding: 14px; spacing: 8px; alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 7px; height: 22px;
+                        Image { width: 18px; source: @image-url("icons/shield.svg"); colorize: #a595ff; }
+                        Label { text: Shell.ru ? "Режим подключения" : "Connection mode"; font-weight: 600; }
+                    }
+                    if root.height > 520px: Label {
+                        color: #a7aec6; font-size: 13px; wrap: word-wrap;
+                        text: Shell.connected ? (Shell.ru ? "Для смены режима отключите VPN." : "Disconnect to change mode.")
+                            : Shell.mode == "proxy" ? (Shell.ru ? "Укажите адрес прокси в приложениях." : "Set the proxy address in your apps.")
+                            : Shell.mode == "tun" ? (Shell.ru ? "Маршрутизация через виртуальный адаптер." : "Route traffic through a virtual adapter.")
+                            : (Shell.ru ? "Для приложений с поддержкой системного прокси." : "For apps that follow system proxy settings.");
+                    }
+                    HorizontalLayout {
+                        height: 36px; spacing: 6px;
+                        Mode { mode: "system_proxy"; compact: true; caption: Shell.ru ? "Системный" : "System proxy"; }
+                        Mode { mode: "proxy"; compact: true; caption: Shell.ru ? "Локальный" : "Local proxy"; }
+                        Mode { mode: "tun"; width: 54px; compact: true; caption: "TUN"; }
+                    }
+                    Rectangle { height: 1px; background: #292e42; }
+                    HorizontalLayout { spacing: 7px;
+                        Image { width: 18px; source: @image-url("icons/smart.svg"); colorize: #a595ff; }
+                        Label { text: "Smart Connect"; horizontal-stretch: 1; }
+                        Toggle { accessible-label: "Smart Connect"; checked: Shell.smart; enabled: !Shell.busy; toggled => { Shell.command("smart"); } }
+                    }
+                    if root.height > 560px: Label {
+                        color: #a7aec6; font-size: 13px; wrap: word-wrap;
+                        text: Shell.ru ? "Автовыбор самого быстрого доступного сервера." : "Automatically select the fastest available server.";
+                    }
+                }
+            }
+            Action {
+                height: 52px; glyph: @image-url("icons/conns.svg"); border-radius: 15px;
+                caption: (Shell.ru ? "Соединения   ·   " : "Connections   ·   ") + Shell.count;
+                activated => { Shell.page = "conns"; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 25%; spacing: 14px;
+        Metric {}
+        Metric { upload: true; }
+    }
+}

@@ -1,0 +1,98 @@
+// Local artwork only. Unillustrated flags retain their ISO monogram.
+struct Bands { a: color, b: color, c: color }
+
+export component Avatar inherits Rectangle {
+    in property <string> code;
+    width: 44px;
+    height: 36px;
+
+    private property <bool> vertical: code == "FR" || code == "IT" || code == "BE"
+        || code == "IE" || code == "RO" || code == "CI";
+    private property <Bands> bands:
+        code == "DE" ? {a: #17171b, b: #dd2438, c: #ffce35} :
+        code == "NL" ? {a: #ae1c28, b: #fff, c: #21468b} :
+        code == "RU" ? {a: #fff, b: #174ca2, c: #da302e} :
+        code == "AT" ? {a: #ed2939, b: #fff, c: #ed2939} :
+        code == "EE" ? {a: #2287cc, b: #111, c: #fff} :
+        code == "LT" ? {a: #fdb913, b: #006a44, c: #c1272d} :
+        code == "LU" ? {a: #ed2939, b: #fff, c: #00a1de} :
+        code == "BG" ? {a: #fff, b: #00966e, c: #d62612} :
+        code == "HU" ? {a: #ce2939, b: #fff, c: #477050} :
+        code == "AM" ? {a: #d90012, b: #0033a0, c: #f2a800} :
+        code == "FR" ? {a: #164394, b: #fff, c: #ed2939} :
+        code == "IT" ? {a: #009246, b: #fff, c: #ce2b37} :
+        code == "BE" ? {a: #161616, b: #fdda24, c: #ef3340} :
+        code == "IE" ? {a: #169b62, b: #fff, c: #ff883e} :
+        code == "CI" ? {a: #f77f00, b: #fff, c: #009e60} :
+        code == "RO" ? {a: #002b7f, b: #fcd116, c: #ce1126} :
+        code == "UA" ? {a: #0867bd, b: #ffda36, c: transparent} :
+        code == "PL" ? {a: #fff, b: #dc143c, c: transparent} :
+        code == "ID" || code == "MC" ? {a: #e52636, b: #fff, c: transparent} :
+        {a: transparent, b: transparent, c: transparent};
+    private property <bool> nordic: code == "FI" || code == "SE" || code == "DK" || code == "NO" || code == "IS";
+    private property <color> cross-color: code == "FI" ? #003580 : code == "SE" ? #fecc02 : #fff;
+    private property <image> empty-image;
+    private property <image> artwork:
+        code == "US" ? @image-url("icons/flags/us.svg") :
+        code == "GB" ? @image-url("icons/flags/gb.svg") :
+        code == "CA" ? @image-url("icons/flags/ca.svg") :
+        code == "TR" ? @image-url("icons/flags/tr.svg") :
+        code == "CZ" ? @image-url("icons/flags/cz.svg") :
+        code == "ES" ? @image-url("icons/flags/es.svg") :
+        code == "CN" ? @image-url("icons/flags/cn.svg") :
+        code == "SG" ? @image-url("icons/flags/sg.svg") :
+        code == "IL" ? @image-url("icons/flags/il.svg") :
+        code == "IN" ? @image-url("icons/flags/in.svg") :
+        code == "BR" ? @image-url("icons/flags/br.svg") : empty-image;
+    private property <bool> fallback: bands.a == transparent && !nordic && artwork.width == 0
+        && code != "JP" && code != "CH";
+
+    Rectangle {
+        width: 44px; height: root.fallback ? 36px : 30px;
+        border-radius: 7px; clip: true;
+        if root.fallback: Rectangle {
+            background: @linear-gradient(135deg, #42357a, #224466);
+            Text {
+                text: root.code == "" ? "M" : root.code;
+                color: #e4dfff; font-size: 15px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.artwork.width > 0: Image {
+            source: root.artwork; width: 100%; height: 100%; image-fit: fill;
+        }
+        if root.bands.a != transparent: Rectangle {
+            background: root.bands.b;
+            Rectangle {
+                x: 0px; y: 0px; background: root.bands.a;
+                width: root.vertical ? 15px : 44px;
+                height: root.vertical ? 30px : root.bands.c == transparent ? 15px : 10px;
+            }
+            Rectangle {
+                x: root.vertical ? 29px : 0px; y: root.vertical ? 0px : 20px;
+                width: root.vertical ? 15px : 44px; height: root.vertical ? 30px : 10px;
+                background: root.bands.c;
+            }
+        }
+        if root.nordic: Rectangle {
+            background: root.code == "FI" ? #fff : root.code == "SE" ? #006aa7 :
+                root.code == "IS" ? #02529c : #c8102e;
+            Rectangle { x: 12px; width: 8px; background: root.cross-color; }
+            Rectangle { height: 8px; background: root.cross-color; }
+            if root.code == "IS" || root.code == "NO": Rectangle {
+                background: transparent;
+                Rectangle { x: 14px; width: 4px; background: root.code == "IS" ? #dc1e35 : #00205b; }
+                Rectangle { height: 4px; background: root.code == "IS" ? #dc1e35 : #00205b; }
+            }
+        }
+        if root.code == "JP": Rectangle {
+            background: #fff;
+            Rectangle { width: 18px; height: 18px; border-radius: 9px; background: #bc002d; }
+        }
+        if root.code == "CH": Rectangle {
+            background: #ed1c24;
+            Rectangle { width: 6px; height: 20px; background: #fff; }
+            Rectangle { height: 6px; width: 20px; background: #fff; }
+        }
+    }
+}

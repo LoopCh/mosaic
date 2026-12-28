@@ -41,7 +41,7 @@ use monitor::bytes;
 
 struct Traffic {
     previous: Option<(std::time::Instant, u64, u64)>,
-    samples: [u64; 60],
+    samples: [[u64; 60]; 2],
 }
 
 impl Traffic {
@@ -58,19 +58,49 @@ impl Traffic {
         let b = rate(down.saturating_sub(received));
         sh.set_upload_rate(format!("{}/s", bytes(a)).into());
         sh.set_download_rate(format!("{}/s", bytes(b)).into());
-        if a == 0 && b == 0 && self.samples.iter().all(|n| *n == 0) {
-            return;
+        for (index, rate) in [a, b].into_iter().enumerate() {
+            let data = &mut self.samples[index];
+            if rate == 0 && data.iter().all(|n| *n == 0) {
+                continue;
+            }
+            data.rotate_left(1);
+            data[59] = rate;
+            if index == 0 {
+                sh.set_sent(chart(data, [178, 151, 255]));
+            } else {
+                sh.set_traffic(chart(data, [84, 201, 255]));
+            }
         }
-        self.samples.rotate_left(1);
-        self.samples[59] = a.saturating_add(b);
-        let peak = self.samples.iter().copied().max().unwrap_or(0).max(1) as f32;
-        sh.set_traffic(slint::ModelRc::new(slint::VecModel::from(
-            self.samples
-                .iter()
-                .map(|n| *n as f32 / peak)
-                .collect::<Vec<_>>(),
-        )));
     }
+}
+
+// One small raster per direction per second. Interpolate between consecutive
+// readings, keeping the envelope inside the actual peak of the last minute.
+fn chart(samples: &[u64; 60], rgb: [u8; 3]) -> slint::Image {
+    let peak = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(591, 96);
+    let pixels = buffer.make_mut_bytes();
+    let mut previous = 0.;
+    for x in 0..591 {
+        let i = x / 10;
+        let t = (x % 10) as f32 / 10.;
+        let y =
+            93. - 90. * (samples[i] as f32 * (1. - t) + samples[(i + 1).min(59)] as f32 * t) / peak;
+        if x == 0 {
+            previous = y;
+        }
+        for row in (y.min(previous) as usize).saturating_sub(1)..96 {
+            let pixel = &mut pixels[(row * 591 + x) * 4..][..4];
+            pixel[..3].copy_from_slice(&rgb);
+            pixel[3] = if row as f32 <= y.max(previous) + 1. {
+                240
+            } else {
+                75 - (row * 3 / 4) as u8
+            };
+        }
+        previous = y;
+    }
+    slint::Image::from_rgba8(buffer)
 }
 fn safe_name(name: &str) -> &str {
     if name.contains(['/', '\\', '?', '#', '@', '=']) || name.contains(char::is_control) {
@@ -101,20 +131,35 @@ fn refresh(ui: &Dashboard, s: &Snapshot) {
         }
         .into(),
     );
-    sh.set_node(
-        s.nodes
-            .iter()
-            .find(|n| Some(&n.node.id) == s.selected.as_ref())
-            .map(|n| {
-                format!(
-                    "{}   ·   {}",
-                    safe_name(&n.node.name),
-                    n.effective.map(|k| k.label()).unwrap_or("—")
-                )
-            })
-            .unwrap_or_default()
+    if let Some(n) = s
+        .nodes
+        .iter()
+        .find(|n| Some(&n.node.id) == s.selected.as_ref())
+    {
+        let name = safe_name(&n.node.name);
+        sh.set_country(nodes::country(name).into());
+        let clean = name.trim_matches(|c: char| c.is_whitespace() || ('🇦'..='🇿').contains(&c));
+        sh.set_node(
+            if clean.is_empty() {
+                n.node.protocol.name()
+            } else {
+                clean
+            }
             .into(),
-    );
+        );
+        sh.set_protocol(
+            format!(
+                "{}   ·   {}",
+                n.node.protocol.name(),
+                n.effective.map(|k| k.label()).unwrap_or("—")
+            )
+            .into(),
+        );
+    } else {
+        sh.set_node(Default::default());
+        sh.set_country(Default::default());
+        sh.set_protocol(Default::default());
+    }
     sh.set_port(s.status.listen_port.unwrap_or(s.settings.listen_port) as i32);
     sh.set_updatable(s.engine_updates);
     sh.set_updated(s.engines_updated);
@@ -149,6 +194,13 @@ fn telemetry(ui: &Dashboard, ctl: &Controller) -> bool {
     let ru = sh.get_ru();
     if sh.get_busy() {
         if let Some(step) = ctl.progress().step {
+            sh.set_lit(match step {
+                "engines" => 6,
+                "check" => 10,
+                "route" => 13,
+                "dns" => 15,
+                _ => 2,
+            });
             sh.set_progress(
                 match step {
                     "dns" => text(ru, "Разрешение адресов…", "Resolving hosts…"),
@@ -258,6 +310,8 @@ impl Bridge {
         let quiet = cmd == "refresh";
         let ru = sh.get_ru();
         sh.set_busy(true);
+        sh.set_connecting(matches!(cmd, "connect" | "startup"));
+        sh.set_lit(2);
         sh.set_cancellable(matches!(cmd, "check_site" | "connect" | "startup"));
         sh.set_progress(text(ru, "Выполняется…", "Working…").into());
         let ctl = self.ctl.clone();
@@ -304,7 +358,7 @@ impl Bridge {
             let snap = ctl.snapshot().await;
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let sh = ui.global::<Shell>();
-                sh.set_busy(false);
+                sh.set_busy(false);sh.set_connecting(false);
                 sh.set_cancellable(false);
                 if sh.get_quitting() {
                     let _ = slint::quit_event_loop();
@@ -326,6 +380,8 @@ impl Bridge {
                                 } else {
                                     format!("Added: {a} · Updated: {u} · Warnings: {errors}")
                                 }
+                            } else if matches!(cmd, "startup" | "connect" | "disconnect" | "mode" | "set_smart") {
+                                String::new()
                             } else {
                                 text(ru, "Готово", "Done").to_string()
                             };
@@ -475,7 +531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut slow = false;
     let mut traffic = Traffic {
         previous: None,
-        samples: [0; 60],
+        samples: [[0; 60]; 2],
     };
     timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let Some(ui) = worker.ui.upgrade() else {
@@ -487,6 +543,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sh.set_confirm_quit(cmd == "confirm");
         }
         let shown = ui.window().is_visible() && !ui.window().is_minimized();
+        sh.set_shown(shown);
         let m = ui.global::<MonitorState>();
         if m.get_checking() && (!ui.window().is_visible() || sh.get_page() != "check") {
             m.invoke_cancel();
@@ -516,7 +573,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if shown && sh.get_page() == "home" && sh.get_connected() {
             traffic.sample(&sh, &worker.ctl);
         } else if traffic.previous.take().is_some() {
-            traffic.samples.fill(0);
+            traffic.samples.fill([0; 60]);
+            sh.set_sent(Default::default());
             sh.set_traffic(Default::default());
             sh.set_upload_rate(Default::default());
             sh.set_download_rate(Default::default());

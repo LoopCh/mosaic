@@ -384,30 +384,16 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
             value,
         });
     };
+    // Keep each section contiguous; SettingsPage labels it by its first key.
     add(
         "ui_language",
-        "Language",
-        "Язык",
+        "Interface language",
+        "Язык интерфейса",
         &[
             ("auto", "Automatic", "Автоматически"),
             ("en", "English", "English"),
             ("ru", "Русский", "Русский"),
         ],
-    );
-    add("mode", "Connection mode", "Режим подключения", MODES);
-    add(
-        "auto_connect",
-        "Connect on launch",
-        "Подключаться при запуске",
-        &[],
-    );
-    let mut startup = vec![("last", "Last used", "Последний")];
-    startup.extend_from_slice(MODES);
-    add(
-        "startup_mode",
-        "Auto-connect mode",
-        "Режим автоподключения",
-        &startup,
     );
     if matches!(platform, "linux" | "windows") {
         add(
@@ -423,25 +409,55 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
         "Сворачивать в трей при закрытии",
         &[],
     );
+    add(
+        "check_updates",
+        "Check for updates",
+        "Проверять обновления",
+        &[],
+    );
+
+    add("mode", "Connection mode", "Режим подключения", MODES);
+    add(
+        "auto_connect",
+        "Connect on launch",
+        "Подключаться при запуске",
+        &[],
+    );
+    let mut startup = vec![("last", "Last used", "Последний")];
+    startup.extend_from_slice(MODES);
+    add(
+        "startup_mode",
+        "Auto-connect mode",
+        "Режим автоподключения",
+        &startup,
+    );
     add("listen_port", "Proxy port", "Порт прокси", &[]);
     add(
-        "kill_switch",
-        "Kill switch · block on TUN failure",
-        "Блокировать трафик при сбое TUN",
+        "allow_lan",
+        "Share proxy on LAN",
+        "Доступ к прокси из локальной сети",
         &[],
     );
     add(
+        "lan_password",
+        "LAN proxy password",
+        "Пароль прокси для локальной сети",
+        &[],
+    );
+
+    add("kill_switch", "Kill switch", "Аварийная блокировка", &[]);
+    add(
         "webrtc_protection",
-        "WebRTC protection · TUN",
-        "Защита WebRTC · TUN",
+        "WebRTC leak protection",
+        "Защита от утечек WebRTC",
         &[],
     );
     add("block_quic", "Block QUIC", "Блокировать QUIC", &[]);
     if platform == "windows" {
         add(
             "dns_leak_protection",
-            "DNS leak protection · TUN",
-            "Защита от утечек DNS · TUN",
+            "DNS leak protection",
+            "Защита от утечек DNS",
             &[],
         );
     }
@@ -477,18 +493,7 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
             ("local", "Local (direct)", "Локальный (напрямую)"),
         ],
     );
-    add(
-        "allow_lan",
-        "Share proxy on LAN",
-        "Доступ к прокси из сети LAN",
-        &[],
-    );
-    add(
-        "lan_password",
-        "LAN password · 12–255 ASCII",
-        "Пароль LAN · 12–255 ASCII",
-        &[],
-    );
+
     add("test_url", "Latency test URL", "URL проверки задержки", &[]);
     add(
         "user_agent",
@@ -498,14 +503,8 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
     );
     add(
         "sub_update_hours",
-        "Refresh hours · 0 = manual",
-        "Обновление, ч · 0 = вручную",
-        &[],
-    );
-    add(
-        "check_updates",
-        "Check for updates",
-        "Проверять обновления",
+        "Subscription refresh interval",
+        "Интервал обновления подписок",
         &[],
     );
     add(

@@ -1,10 +1,11 @@
 import { ListView } from "std-widgets.slint";
 import { Shell, Action, Label, Panel } from "common.slint";
+import { Avatar } from "flags.slint";
 
 export struct ServerRow {
     id: string, name: string, summary: string, active: bool,
     engine: string, effective: string, xray: bool, singbox: bool,
-    latency: int, failed: bool,
+    code: string, latency: int, failed: bool, rtt: bool,
 }
 
 export struct SubscriptionRow {
@@ -45,24 +46,25 @@ component Field inherits Rectangle {
     in property <string> hint;
     in property <bool> secret;
     in property <bool> multiline;
+    in property <bool> searchable;
     in-out property <string> value <=> input.text;
     callback edited(string);
     forward-focus: input;
-    background: #111421;
+    background: #151826;
     border-radius: 11px;
     border-width: 1px;
-    border-color: input.has-focus ? #b7aaff : #30364c;
+    border-color: input.has-focus ? #886bff : #292e42;
     Rectangle {
-        x: 12px; width: parent.width - 24px;
+        x: 12px; width: parent.width - 24px - (root.searchable && input.text != "" ? 94px : 0px);
         y: 6px; height: parent.height - 12px;
         clip: true;
-        if input.text == "": Label { text: root.hint; color: #979fb8; }
+        if input.text == "": Label { text: root.hint; color: #9ea7bf; font-size: 14px; }
         input := TextInput {
             read-only: !root.editable;
             width: parent.width;
             height: parent.height;
             color: #eeeef7;
-            font-size: 15px;
+            font-size: 14px;
             input-type: root.secret ? InputType.password : InputType.text;
             single-line: !root.multiline;
             wrap: root.multiline ? TextWrap.char-wrap : TextWrap.no-wrap;
@@ -70,71 +72,103 @@ component Field inherits Rectangle {
             edited => { root.edited(self.text); }
         }
     }
+    if root.searchable && input.text != "": HorizontalLayout {
+        x: parent.width - 99px; width: 95px; height: 32px;
+        Label {
+            horizontal-stretch: 1; horizontal-alignment: center;
+            text: NodesState.servers.length + " / " + NodesState.total;
+            font-size: 12px; color: #9ea7bf;
+        }
+        Action {
+            width: 32px; glyph: @image-url("icons/close.svg");
+            accessible-label: Shell.ru ? "Очистить поиск" : "Clear search";
+            activated => { input.text = ""; root.edited(""); input.focus(); }
+        }
+    }
 }
 
 component ServerCard inherits Panel {
     in property <ServerRow> server;
+    in property <bool> managing;
+    callback toggle();
     callback remove();
-    background: server.active ? #282344 : #171b2a;
-    border-color: server.active ? #7360cf : #292d40;
-    VerticalLayout {
-        padding: 10px; spacing: 6px;
-        HorizontalLayout {
-            spacing: 8px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                Label { text: root.server.name; font-weight: 700; }
-                Label {
-                    text: root.server.summary + "  ·  " + (root.server.effective == ""
-                        ? (Shell.ru ? "Нет движка" : "Unsupported") : root.server.effective);
-                    color: root.server.effective == "" ? #ff989f : #a7aec6;
-                    font-size: 13px;
-                }
-            }
+    background: server.active ? #211e3b : #151826;
+    border-color: server.active ? #886bff : #292e42;
+    border-radius: 14px;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px; spacing: 10px;
+        Avatar { code: root.server.code; y: (parent.height - self.height) / 2; }
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center; spacing: 3px;
+            Label { text: root.server.name; font-weight: 600; min-width: 0px; }
             Label {
-                width: 84px; horizontal-alignment: right;
-                color: root.server.failed ? #ff989f : #57dfb7;
+                min-width: 0px;
+                text: (root.server.name == root.server.summary ? "" : root.server.summary + "  ·  ") + (root.server.effective == ""
+                    ? (Shell.ru ? "Нет движка" : "Unsupported") : root.server.effective);
+                color: root.server.effective == "" ? #ff96a7 : #9ea7bf;
+                font-size: 12px;
+            }
+        }
+        if !root.managing: HorizontalLayout {
+            height: 34px; y: (parent.height - self.height) / 2; spacing: 7px;
+            Label {
+                width: 86px; horizontal-alignment: center; font-size: 13px; font-weight: 600;
+                color: root.server.failed ? #ff96a7 : root.server.latency < 0 ? #9ea7bf
+                    : root.server.latency < (root.server.rtt ? 150 : 300) ? #44d9ad
+                    : root.server.latency < (root.server.rtt ? 400 : 800) ? #f3c379 : #ff96a7;
                 text: root.server.failed ? (Shell.ru ? "Ошибка" : "Failed")
                     : root.server.latency < 0 ? "—" : root.server.latency + (Shell.ru ? " мс" : " ms");
             }
             Action {
-                width: 96px; caption: Shell.ru ? "Изменить" : "Edit";
-                enabled: !Shell.busy && !NodesState.checking;
-                activated => { NodesState.open-editor(root.server.id); }
+                width: 78px; compact: true; glyph: @image-url("icons/signal.svg");
+                caption: Shell.ru ? "Тест" : "Test"; enabled: !Shell.busy && root.server.effective != "";
+                activated => { NodesState.server-action("test", root.server.id); }
             }
-            Action {
-                width: 106px; selected: root.server.active;
-                enabled: !Shell.busy && !root.server.active && root.server.effective != "";
-                caption: root.server.active ? (Shell.ru ? "Выбран" : "Selected") : (Shell.ru ? "Выбрать" : "Select");
+            if root.server.active: Label {
+                width: 94px; horizontal-alignment: center; color: #c5b6ff; font-size: 13px; font-weight: 600;
+                text: Shell.ru ? "Выбран" : "Selected";
+            }
+            if !root.server.active: Action {
+                width: 94px; compact: true;
+                enabled: !Shell.busy && root.server.effective != "";
+                caption: Shell.ru ? "Выбрать" : "Select";
                 activated => { NodesState.server-action("select", root.server.id); }
             }
         }
-        HorizontalLayout {
-            spacing: 6px;
+        if root.managing: HorizontalLayout {
+            height: 34px; y: (parent.height - self.height) / 2; spacing: 5px;
             Action {
-                width: 72px; caption: Shell.ru ? "Авто" : "Auto";
+                width: 58px; compact: true; caption: Shell.ru ? "Авто" : "Auto";
                 selected: root.server.engine == "auto"; enabled: !Shell.busy;
                 activated => { NodesState.server-action("auto", root.server.id); }
             }
             Action {
-                width: 72px; caption: "Xray";
+                width: 54px; compact: true; caption: "Xray";
                 selected: root.server.engine == "xray"; enabled: !Shell.busy && root.server.xray;
                 activated => { NodesState.server-action("xray", root.server.id); }
             }
             Action {
-                width: 94px; caption: "sing-box";
+                width: 76px; compact: true; caption: "sing-box";
                 selected: root.server.engine == "singbox"; enabled: !Shell.busy && root.server.singbox;
                 activated => { NodesState.server-action("singbox", root.server.id); }
             }
-            Rectangle { horizontal-stretch: 1; }
             Action {
-                width: 78px; caption: Shell.ru ? "Тест" : "Test"; enabled: !Shell.busy && root.server.effective != "";
-                activated => { NodesState.server-action("test", root.server.id); }
+                width: 90px; compact: true; caption: Shell.ru ? "Изменить" : "Edit";
+                enabled: !Shell.busy && !NodesState.checking;
+                activated => { NodesState.open-editor(root.server.id); }
             }
             Action {
-                width: 106px; caption: Shell.ru ? "Удалить" : "Delete"; enabled: !Shell.busy;
+                width: 78px; compact: true; danger: true; caption: Shell.ru ? "Удалить" : "Delete"; enabled: !Shell.busy;
                 activated => { root.remove(); }
             }
+        }
+        Action {
+            width: 34px; height: 34px; y: (parent.height - self.height) / 2;
+            selected: root.managing;
+            glyph: root.managing ? @image-url("icons/close.svg") : @image-url("icons/settings.svg");
+            accessible-label: root.managing ? (Shell.ru ? "Закрыть" : "Close")
+                : (Shell.ru ? "Настройки сервера" : "Server settings");
+            activated => { root.toggle(); }
         }
     }
 }
@@ -275,6 +309,7 @@ component ImportForm inherits Panel {
 export component Nodes inherits Rectangle {
     private property <bool> subscriptions;
     private property <bool> importing;
+    private property <string> managing-id;
     private property <string> delete-id;
     private property <string> delete-name;
     function confirm-remove(id: string, name: string) {
@@ -300,7 +335,7 @@ export component Nodes inherits Rectangle {
                 height: 44px; spacing: 10px;
                 Action { horizontal-stretch: 1; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { root.delete-id = ""; } }
                 Action {
-                    horizontal-stretch: 1; enabled: !Shell.busy; caption: Shell.ru ? "Удалить" : "Delete";
+                    horizontal-stretch: 1; danger: true; enabled: !Shell.busy; caption: Shell.ru ? "Удалить" : "Delete";
                     activated => {
                         if root.subscriptions {
                             NodesState.subscription-action("delete", root.delete-id);
@@ -317,20 +352,26 @@ export component Nodes inherits Rectangle {
     if !root.importing && root.delete-id == "" && NodesState.edit-id == "": VerticalLayout {
         spacing: 10px;
         HorizontalLayout {
-            height: 44px; spacing: 8px;
-            Action { width: 106px; caption: Shell.ru ? "‹ Главная" : "‹ Home"; activated => { Shell.page = "home"; } }
+            height: 38px; spacing: 8px;
             Action {
-                horizontal-stretch: 1; selected: !root.subscriptions;
+                width: 140px; selected: !root.subscriptions;
                 caption: (Shell.ru ? "Серверы  " : "Servers  ") + NodesState.total;
                 activated => { root.subscriptions = false; }
             }
             Action {
-                horizontal-stretch: 1; selected: root.subscriptions;
+                width: 166px; selected: root.subscriptions;
                 caption: (Shell.ru ? "Подписки  " : "Subscriptions  ") + NodesState.subscriptions.length;
-                activated => { root.subscriptions = true; }
+                activated => { root.managing-id = ""; root.subscriptions = true; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.subscriptions: Action {
+                width: 154px; enabled: !Shell.busy && NodesState.subscriptions.length > 0;
+                glyph: @image-url("icons/refresh.svg");
+                caption: Shell.ru ? "Обновить все" : "Update all";
+                activated => { NodesState.subscription-action("update-all", ""); }
             }
             Action {
-                width: 112px; primary: true; enabled: !Shell.busy;
+                width: 124px; primary: true; enabled: !Shell.busy;
                 caption: root.subscriptions ? (Shell.ru ? "+ Добавить" : "+ Add") : (Shell.ru ? "+ Импорт" : "+ Import");
                 activated => { root.importing = true; }
             }
@@ -338,15 +379,16 @@ export component Nodes inherits Rectangle {
         if !root.subscriptions: VerticalLayout {
             spacing: 10px;
             HorizontalLayout {
-                height: 44px; spacing: 10px;
+                height: 40px; spacing: 10px;
                 Field {
-                    horizontal-stretch: 1;
-                    hint: Shell.ru ? "Имя, протокол или движок" : "Name, protocol or engine";
+                    horizontal-stretch: 1; searchable: true;
+                    hint: Shell.ru ? "Поиск по имени, коду страны, протоколу или движку" : "Search by name, country code, protocol or engine";
                     value <=> NodesState.query;
-                    edited(value) => { NodesState.search(value); }
+                    edited(value) => { root.managing-id = ""; NodesState.search(value); }
                 }
                 Action {
-                    width: 158px; enabled: !Shell.busy && NodesState.total > 0;
+                    width: 124px; enabled: !Shell.busy && NodesState.total > 0;
+                    glyph: @image-url("icons/signal.svg");
                     caption: Shell.ru ? "Тест всех" : "Test all";
                     activated => { NodesState.server-action("test-all", ""); }
                 }
@@ -363,9 +405,11 @@ export component Nodes inherits Rectangle {
             if NodesState.servers.length > 0: ListView {
                 vertical-stretch: 1;
                 for item in NodesState.servers: Rectangle {
-                    height: 122px;
+                    height: 76px;
                     ServerCard {
-                        height: 114px; server: item;
+                        y: 0px; height: 68px; server: item;
+                        managing: root.managing-id == item.id;
+                        toggle => { root.managing-id = self.managing ? "" : item.id; }
                         remove => { root.confirm-remove(item.id, item.name); }
                     }
                 }
@@ -373,42 +417,49 @@ export component Nodes inherits Rectangle {
         }
         if root.subscriptions: VerticalLayout {
             spacing: 10px;
-            Action {
-                height: 44px; enabled: !Shell.busy && NodesState.subscriptions.length > 0;
-                caption: Shell.ru ? "Обновить все" : "Update all";
-                activated => { NodesState.subscription-action("update-all", ""); }
-            }
             if NodesState.subscriptions.length == 0: Label {
                 horizontal-alignment: center; vertical-stretch: 1; color: #b6bbd2;
                 text: Shell.ru ? "Подписок пока нет" : "No subscriptions yet";
             }
-            ListView {
+            if NodesState.subscriptions.length > 0: ListView {
                 vertical-stretch: 1;
                 for sub in NodesState.subscriptions: Rectangle {
-                    height: 98px;
+                    height: 84px;
                     Panel {
-                        height: 90px;
+                        y: 0px; height: 76px; border-radius: 14px;
+                        border-color: sub.warning ? #735335 : #292e42;
                         HorizontalLayout {
-                            padding: 12px; spacing: 8px;
+                            padding-left: 14px; padding-right: 12px; spacing: 10px;
+                            Rectangle {
+                                width: 44px; height: 36px; y: (parent.height - self.height) / 2;
+                                border-radius: 10px; background: sub.warning ? #3e3027 : #302658;
+                                Image {
+                                    source: sub.warning ? @image-url("icons/warn.svg") : @image-url("icons/nodes.svg");
+                                    colorize: sub.warning ? #f3c379 : #c5b6ff; width: 20px; height: 20px;
+                                }
+                            }
                             VerticalLayout {
-                                horizontal-stretch: 1;
-                                Label { text: sub.name; font-weight: 700; }
+                                horizontal-stretch: 1; alignment: center; spacing: 3px;
+                                Label { text: sub.name; font-weight: 600; min-width: 0px; }
                                 Label {
-                                    color: #a7aec6; font-size: 13px;
+                                    color: #9ea7bf; font-size: 12px; min-width: 0px;
                                     text: (Shell.ru ? "Серверов: " : "Servers: ") + sub.count + "   ·   " +
                                         (sub.updated == "" ? (Shell.ru ? "Не обновлялась" : "Never updated") : sub.updated);
                                 }
                                 if sub.warning: Label {
-                                    color: #f3c379; font-size: 13px;
+                                    color: #f3c379; font-size: 12px;
                                     text: Shell.ru ? "Проблема при обновлении" : "Update reported a problem";
                                 }
                             }
                             Action {
-                                width: 106px; enabled: !Shell.busy; caption: Shell.ru ? "Обновить" : "Update";
+                                width: 112px; height: 34px; y: (parent.height - self.height) / 2;
+                                glyph: @image-url("icons/refresh.svg"); compact: true;
+                                enabled: !Shell.busy; caption: Shell.ru ? "Обновить" : "Update";
                                 activated => { NodesState.subscription-action("update", sub.token); }
                             }
                             Action {
-                                width: 96px; enabled: !Shell.busy; caption: Shell.ru ? "Удалить" : "Delete";
+                                width: 84px; height: 34px; y: (parent.height - self.height) / 2;
+                                compact: true; danger: true; enabled: !Shell.busy; caption: Shell.ru ? "Удалить" : "Delete";
                                 activated => { root.confirm-remove(sub.token, sub.name); }
                             }
                         }

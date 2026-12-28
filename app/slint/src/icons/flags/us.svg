@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="30" viewBox="0 0 44 30">
+  <rect width="44" height="30" fill="#fff"/>
+  <path stroke="#b22234" stroke-width="2.31" d="M0 1.15h44M0 5.77h44M0 10.38h44M0 15h44M0 19.62h44M0 24.23h44M0 28.85h44"/>
+  <rect width="20" height="16.15" fill="#3c3b6e"/>
+  <path stroke="white" stroke-width="1.2" stroke-dasharray="1.2 2" d="M1.4 2h18M3 3.5h15M1.4 5h18M3 6.5h15M1.4 8h18M3 9.5h15M1.4 11h18M3 12.5h15M1.4 14h18"/>
+</svg>

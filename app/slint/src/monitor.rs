@@ -519,11 +519,13 @@ fn site_row(ru: bool, report: &Value, name: &str, r: &Value) -> MonitorRow {
         extra.push_str(tr(ru, " · Depends on app", " · Зависит от приложения"));
     }
     MonitorRow {
-        title: format!("{} · {name}", field(report, "host")).into(),
+        title: field(report, "host").into(),
+        node: name.into(),
         status: status.into(),
         detail: detail.into(),
         extra: extra.into(),
         tone,
+        ..Default::default()
     }
 }
 
@@ -588,6 +590,7 @@ fn logs(ui: &Dashboard, ctl: &Controller) {
             },
             detail: mosaic_core::diag::redact(&e.msg, &[]).into(),
             extra: e.source.into(),
+            ..Default::default()
         })
         .chain(m.get_history().iter())
         .take(5000)
@@ -677,22 +680,16 @@ pub fn tick(ui: &Dashboard, ctl: &Controller) {
             if let Some(process) = r.process {
                 detail.push_str(&format!(" · {process}"));
             }
-            let mut extra = format!(
-                "↓ {}     ↑ {}     ·     {}:{:02}",
-                bytes(r.down),
-                bytes(r.up),
-                secs / 60,
-                secs % 60
-            );
-            if let Some(e) = r.error {
-                extra.push_str(&format!(" · {e}"));
-            }
             MonitorRow {
                 title: format!("{}:{}", r.host, r.port).into(),
                 status: status.into(),
                 tone,
                 detail: detail.into(),
-                extra: extra.into(),
+                down: bytes(r.down).into(),
+                up: bytes(r.up).into(),
+                elapsed: format!("{}:{:02}", secs / 60, secs % 60).into(),
+                extra: r.error.unwrap_or_default().into(),
+                ..Default::default()
             }
         })
         .collect();

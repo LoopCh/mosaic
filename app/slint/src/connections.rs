@@ -89,7 +89,8 @@ fn fresh(cfg: &ConfigState<'_>, kind: i32, target: i32, values: Vec<String>) -> 
 struct Table {
     visible: Vec<(String, Vec<ConnView>)>,
     selected: BTreeMap<u64, ConnView>,
-    folded: HashSet<String>,
+    expanded: HashSet<String>,
+    grouping: i32,
     pending: Vec<ConnView>,
     target: String,
     session: String,
@@ -106,12 +107,38 @@ fn key(r: &ConnView, group: i32) -> String {
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
+fn summary(items: &[ConnView], group: i32) -> String {
+    let mut freq = HashMap::new();
+    for r in items {
+        let label = match group {
+            1 => domain(&r.host),
+            3 => r.outbound.clone(),
+            _ => r.process.clone().unwrap_or_default(),
+        };
+        if !label.is_empty() {
+            *freq.entry(label).or_insert(0usize) += 1;
+        }
+    }
+    let mut list: Vec<_> = freq.into_iter().collect();
+    list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut line = list
+        .iter()
+        .take(3)
+        .map(|p| p.0.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if list.len() > 3 {
+        line.push_str(&format!(" +{}", list.len() - 3));
+    }
+    line
+}
 fn render(ui: &Dashboard, table: &mut Table, ctl: &Controller) {
     let m = ui.global::<TrafficState>();
     let ru = ui.global::<Shell>().get_ru();
     let session = ui.global::<crate::MonitorState>().get_session().to_string();
     if table.session != session {
         table.selected.clear();
+        table.expanded.clear();
         table.session = session;
     }
     let mut rows = ctl.connections();
@@ -168,21 +195,70 @@ fn render(ui: &Dashboard, table: &mut Table, ctl: &Controller) {
         });
         groups[i].1.push(r);
     }
-    table.folded.retain(|s| indexes.contains_key(s));
+    if table.grouping != group {
+        table.expanded.clear();
+        table.grouping = group;
+    }
+    if query.is_empty() && !m.get_active_only() {
+        table.expanded.retain(|s| indexes.contains_key(s));
+    }
+    if group != 0 && matches!(sort, 1 | 2 | 7) {
+        groups.sort_by_cached_key(|(_, rows)| {
+            let total = match sort {
+                7 => rows
+                    .iter()
+                    .map(|r| now.saturating_sub(r.started_ms))
+                    .max()
+                    .unwrap_or(0),
+                _ => rows
+                    .iter()
+                    .map(|r| if sort == 1 { r.down } else { r.up })
+                    .fold(0u64, u64::saturating_add),
+            };
+            if m.get_reverse() {
+                total
+            } else {
+                u64::MAX - total
+            }
+        });
+    }
+    m.set_expanded(
+        group != 0
+            && !groups.is_empty()
+            && groups.iter().all(|(name, _)| table.expanded.contains(name)),
+    );
     let mut result = vec![];
     for (name, items) in &groups {
         if group != 0 {
-            let folded = table.folded.contains(name);
+            let folded = !table.expanded.contains(name);
+            let errors = items.iter().filter(|r| r.error.is_some()).count();
+            let active = items.iter().filter(|r| r.ended_ms.is_none()).count();
+            let secs =
+                now.saturating_sub(items.iter().map(|r| r.started_ms).min().unwrap_or(now)) / 1000;
+            let mut stats = items.len().to_string();
+            if active > 0 {
+                stats.push_str(&if ru {
+                    format!(" · активных: {active}")
+                } else {
+                    format!(" · active: {active}")
+                });
+            }
+            if errors > 0 {
+                stats.push_str(&if ru {
+                    format!(" · ошибок: {errors}")
+                } else {
+                    format!(" · errors: {errors}")
+                });
+            }
             result.push(TrafficRow {
                 key: format!("g{name}").into(),
                 header: true,
                 selected: items.iter().all(|r| table.selected.contains_key(&r.id)),
-                title: format!(
-                    "{}  {name}  ·  {}",
-                    if folded { "▸" } else { "▾" },
-                    items.len()
-                )
-                .into(),
+                title: format!("{}  {name}  ·  {}", if folded { "▸" } else { "▾" }, stats).into(),
+                app: summary(items, group).into(),
+                elapsed: format!("{}:{:02}", secs / 60, secs % 60).into(),
+                partial: items.iter().any(|r| table.selected.contains_key(&r.id))
+                    && items.iter().any(|r| !table.selected.contains_key(&r.id)),
                 up: bytes(items.iter().map(|r| r.up).sum()).into(),
                 down: bytes(items.iter().map(|r| r.down).sum()).into(),
                 ..Default::default()
@@ -395,7 +471,7 @@ pub fn bind(ui: &Dashboard, ctl: &Arc<Controller>) {
                 m.set_values(Default::default());
             }
             "fold-all" => {
-                t.folded = if t.folded.is_empty() {
+                t.expanded = if !m.get_expanded() {
                     t.visible.iter().map(|(name, _)| name.clone()).collect()
                 } else {
                     HashSet::new()
@@ -403,8 +479,8 @@ pub fn bind(ui: &Dashboard, ctl: &Arc<Controller>) {
             }
             "fold" => {
                 if let Some(name) = id.strip_prefix('g') {
-                    if !t.folded.remove(name) {
-                        t.folded.insert(name.into());
+                    if !t.expanded.remove(name) {
+                        t.expanded.insert(name.into());
                     }
                 }
             }
@@ -431,7 +507,9 @@ pub fn bind(ui: &Dashboard, ctl: &Arc<Controller>) {
                         c.set_port(first.port.to_string().into());
                         c.set_application(first.process.as_deref().unwrap_or_default().into());
                         ui.global::<Shell>().set_page("rules".into());
+                        m.set_preview_id(first.id.to_string().into());
                         c.invoke_preview();
+                        m.set_preview_id(Default::default());
                         return;
                     }
                     "toggle" => {
@@ -505,6 +583,18 @@ mod tests {
             down: 0,
             error: None,
         }
+    }
+    #[test]
+    fn summary_prefers_common_domains() {
+        let rows = [
+            "a.example.org",
+            "test.net",
+            "b.example.org",
+            "z.com",
+            "a.dev",
+        ]
+        .map(row);
+        assert_eq!(summary(&rows, 1), "example.org, a.dev, test.net +1");
     }
     #[test]
     fn domain_matchers() {

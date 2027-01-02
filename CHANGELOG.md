@@ -2,6 +2,15 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.15.4 — Slint desktop beta
+
+- Edit protocol, transport and security fields. Secrets are masked by default.
+- Connect, disconnect and select a node from the tray. Confirm mode changes during a session.
+- Group connections by application, inspect a recorded route alongside a draft,
+  flag overlapping rules and remember the last view and sorting preferences.
+- Restore engine details, reorganize settings and add log filters, history,
+  folder access and side-by-side site diagnostics.
+
 ## 0.15.3 — Slint desktop beta
 
 - Restore the desktop sidebar, home layout, server and subscription list,

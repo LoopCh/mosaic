@@ -1,4 +1,9 @@
 export struct RouteRow { id: string, name: string, rules: string, status: string, down: bool }
+export struct EngineRow {
+    kind: string, name: string, path: string, running: bool,
+    nodes: int, supported: int, pids: string, version: string,
+    latest: string, checked: bool, error: string,
+}
 export global Shell {
     in-out property <[RouteRow]> routes;
     callback test-route(string);
@@ -43,12 +48,12 @@ export global Shell {
     in-out property <string> count;
     in-out property <string> progress;
     in-out property <bool> cancellable;
-    in-out property <string> xray;
-    in-out property <string> singbox;
-    in-out property <string> versions;
+    in-out property <[EngineRow]> engines;
+    in-out property <string> engine-action;
     in-out property <bool> updatable;
     in-out property <bool> updated;
     in-out property <bool> confirm-quit;
+    in-out property <string> pending-mode;
     callback command(string);
     public function connect-button() {
         if !self.busy {

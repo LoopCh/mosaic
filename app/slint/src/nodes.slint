@@ -38,8 +38,16 @@ export global NodesState {
     in-out property <string> edit-name;
     in-out property <string> edit-host;
     in-out property <string> edit-port;
-    in-out property <string> edit-sni;
-    in property <bool> has-sni;
+    in property <string> edit-subscription;
+    in property <string> protocol-title;
+    in property <string> transport-title;
+    in property <string> security-title;
+    in property <[string]> protocol-fields;
+    in property <[string]> transport-fields;
+    in property <[string]> security-fields;
+    in-out property <int> proxy-type: -1;
+    pure callback initial-field(string) -> string;
+    callback change-field(string, string);
     in property <bool> has-link;
     in property <bool> checking;
     in-out property <string> edit-error;
@@ -324,99 +332,230 @@ component LabeledField inherits VerticalLayout {
     in property <string> caption;
     in property <string> hint;
     in property <bool> secret;
+    forward-focus: field;
     in-out property <string> value <=> field.value;
     spacing: 4px; height: 55px;
     Small { height: 15px; text: root.caption; }
     field := Field { editable: root.editable; height: 36px; hint: root.hint; secret: root.secret; }
 }
 
+component EditorCheck inherits Clickable {
+    in property <string> caption;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    height: 30px;
+    accessible-label: caption;
+    accessible-role: checkbox;
+    accessible-checked: checked;
+    activated => { self.checked = !self.checked; self.toggled(self.checked); }
+    Rectangle {
+        x: 0px; width: 16px; height: 16px; border-radius: 4px; border-width: 1px;
+        background: root.checked ? #7c5cff : #161a26;
+        border-color: root.hovered ? #b7a6ff : #ffffff38;
+        if root.checked: Path {
+            width: 10px; height: 8px; stroke: white; stroke-width: 2px;
+            commands: "M 0 4 L 4 8 L 10 0";
+        }
+    }
+    Label { x: 24px; width: parent.width - 24px; font-size: 13px; text: root.caption; }
+}
+
+component EditorGroup inherits Rectangle {
+    in property <string> title;
+    in property <[string]> fields;
+    in property <bool> proxy;
+    in property <bool> reveal;
+    in property <bool> ready;
+    private property <length> column-width: (self.width - 134px) / 2;
+    private property <bool> tall-labels: fields.length >= 3 && (fields[2] == "congestion" || fields[2] == "fingerprint" || fields[2] == "short_id" || fields[2] == "pre_shared_key");
+    private property <length> row-height: tall-labels ? 79px : 65px;
+    height: 31px + ceil((fields.length + (proxy ? 1 : 0)) / 3) * row-height;
+    pure function caption(k: string) -> string {
+        return k == "uuid" ? "UUID" : k == "password" ? (Shell.ru ? "Пароль" : "Password")
+            : k == "username" ? (Shell.ru ? "Логин" : "Login") : k == "flow" ? "Flow"
+            : k == "method" || k == "cipher" ? (Shell.ru ? "Шифр" : "Cipher") : k == "alter_id" ? "alterId"
+            : k == "obfs_password" ? (Shell.ru ? "Пароль обфускации" : "Obfuscation password")
+            : k == "up_mbps" ? (Shell.ru ? "Отдача, Мбит/с" : "Upload, Mbit/s")
+            : k == "down_mbps" ? (Shell.ru ? "Загрузка, Мбит/с" : "Download, Mbit/s")
+            : k == "congestion" ? (Shell.ru ? "Управление перегрузкой" : "Congestion control")
+            : k == "udp_relay_mode" ? "UDP relay mode" : k == "private_key" ? (Shell.ru ? "Закрытый ключ" : "Private key")
+            : k == "peer_public_key" ? (Shell.ru ? "Открытый ключ сервера" : "Server public key")
+            : k == "pre_shared_key" ? "Pre-shared key" : k == "local_address" ? (Shell.ru ? "Адреса интерфейса" : "Interface addresses")
+            : k == "mtu" ? "MTU" : k == "reserved" ? "Reserved" : k == "path" ? (Shell.ru ? "Путь" : "Path")
+            : k == "host" ? "Host" : k == "service_name" ? "gRPC serviceName" : k == "mode" ? "Mode"
+            : k == "sni" ? "SNI" : k == "alpn" ? "ALPN" : k == "fingerprint" ? (Shell.ru ? "Отпечаток TLS" : "TLS fingerprint")
+            : k == "public_key" ? "REALITY public key" : k == "short_id" ? "REALITY short id" : k == "spider_x" ? "spiderX" : k;
+    }
+    Small { y: 0px; height: 23px; text: root.title; font-weight: 600; letter-spacing: 0.5px; }
+    if root.proxy: VerticalLayout {
+        x: 0px; y: 31px; width: root.column-width; height: 55px; spacing: 4px;
+        Small { height: 15px; text: Shell.ru ? "Тип" : "Type"; }
+        Choice {
+            enabled: root.ready; height: 36px; choices: ["SOCKS5", "HTTP", "HTTPS"]; index: NodesState.proxy-type;
+            selected(i) => { NodesState.proxy-type = i; }
+        }
+    }
+    for k[i] in root.fields: cell := Rectangle {
+        private property <int> slot: i + (root.proxy ? 1 : 0);
+        private property <int> column: Math.mod(slot, 3);
+        private property <bool> list-field: k == "alpn" || k == "local_address" || k == "reserved";
+        x: column * (root.column-width + 12px); y: 31px + floor(slot / 3) * root.row-height;
+        width: k == "insecure" ? root.width : column == 2 ? 110px : root.column-width;
+        height: root.row-height - 10px;
+        if k == "insecure": EditorCheck {
+            x: 0px; y: 19px; width: parent.width; enabled: root.ready;
+            caption: Shell.ru ? "Не проверять сертификат" : "Do not check the certificate";
+            checked: NodesState.initial-field(k) == "true";
+            toggled(on) => { NodesState.change-field(k, on ? "true" : "false"); }
+        }
+        if k != "insecure": VerticalLayout {
+            spacing: 4px;
+            Small {
+                height: root.row-height - 50px; min-width: 0px; font-size: cell.list-field ? 11px : 12px;
+                wrap: word-wrap; vertical-alignment: bottom;
+                text: root.caption(k) + (cell.list-field ? (Shell.ru ? " (через запятую)" : " (comma-separated)") : "");
+            }
+            Field {
+                height: 36px; editable: root.ready;
+                secret: !root.reveal && (k == "password" || k == "uuid" || k == "private_key" || k == "pre_shared_key" || k == "obfs_password" || k == "short_id");
+                value: NodesState.initial-field(k);
+                edited(v) => { NodesState.change-field(k, v); }
+            }
+        }
+    }
+}
+
 component ProfileEditor inherits Panel {
+    out property <length> ideal-height: body.preferred-height + 120px + (NodesState.edit-error == "" ? 0px : 34px);
     private property <bool> confirming;
     private property <bool> copied;
+    private property <bool> reveal;
+    private property <bool> proxy: NodesState.proxy-type >= 0;
     private property <bool> ready: !NodesState.checking && !Shell.busy && NodesState.edit-error != "stale";
     clipboard := TextInput { visible: false; read-only: true; }
-    VerticalLayout {
-        padding: 20px; spacing: 8px;
-        Label {
-            height: 28px; font-size: 16px; font-weight: 700;
-            text: Shell.ru ? "Изменить узел" : "Edit node";
+    TouchArea {}
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && !Shell.busy { NodesState.close-editor(); return accept; }
+            return reject;
         }
-        LabeledField {
-            caption: Shell.ru ? "Название" : "Name";
-            value <=> NodesState.edit-name; editable: root.ready;
-            hint: Shell.ru ? "Без изменений" : "Keep existing name";
-        }
-        HorizontalLayout {
-            height: 55px; spacing: 12px;
-            LabeledField {
-                horizontal-stretch: 1; caption: Shell.ru ? "Сервер" : "Server";
-                value <=> NodesState.edit-host; editable: root.ready; hint: "example.org";
-            }
-            LabeledField {
-                width: 110px; caption: Shell.ru ? "Порт" : "Port";
-                value <=> NodesState.edit-port; editable: root.ready;
-            }
-        }
-        if NodesState.has-sni: LabeledField {
-            caption: "SNI"; value <=> NodesState.edit-sni; editable: root.ready;
-            hint: Shell.ru ? "Необязательно" : "Optional";
-        }
-        Label {
-            height: 22px; font-size: 13px; color: #8a90a8;
-            text: Shell.ru ? "Изменение адреса, порта или SNI удалит исходную ссылку."
-                : "Changing the host, port or SNI removes the original link.";
-        }
-        if NodesState.has-link: HorizontalLayout {
-            height: 40px; spacing: 8px;
+        VerticalLayout {
+            padding: 20px; spacing: 10px;
             Label {
-                horizontal-stretch: 1; font-size: 13px;
-                color: root.confirming ? #fbbf24 : #8a90a8;
-                text: root.confirming ? (Shell.ru ? "Ссылка содержит ключи доступа!" : "Link contains credentials!")
-                    : root.copied ? (Shell.ru ? "Скопировано" : "Copied")
-                    : (Shell.ru ? "Исходная ссылка  ••••••" : "Original link  ••••••");
+                height: 24px; font-size: 16px; font-weight: 700;
+                text: Shell.ru ? "Изменить узел" : "Edit node";
             }
-            if root.confirming: Button {
-                ghost: true; caption: Shell.ru ? "Отмена" : "Cancel";
-                activated => { root.confirming = false; }
-            }
-            Button {
-                enabled: root.ready;
-                caption: root.confirming ? (Shell.ru ? "Копировать" : "Confirm copy")
-                    : (Shell.ru ? "Копировать…" : "Copy link…");
-                activated => {
-                    if root.confirming {
-                        clipboard.text = NodesState.original-link();
-                        if clipboard.text != "" {
-                            clipboard.select-all();
-                            clipboard.copy();
-                            clipboard.text = "";
-                            root.copied = true;
+            scroll := ScrollView {
+                vertical-stretch: 1; min-height: 0px;
+                content-width: self.visible-width; content-height: body.preferred-height;
+                body := VerticalLayout {
+                    width: scroll.visible-width - 8px; height: self.preferred-height; spacing: 8px;
+                    if NodesState.edit-subscription != "": Rectangle {
+                        height: 48px; border-radius: 8px; background: #ffbe501a;
+                        Small {
+                            x: 10px; width: parent.width - 20px; color: #ffcf80; wrap: word-wrap;
+                            text: Shell.ru ? "Обновление подписки вернёт исходный вариант узла. Подписка: «" + NodesState.edit-subscription + "»."
+                                : "The next subscription update will restore the original node. Subscription: “" + NodesState.edit-subscription + "”.";
                         }
                     }
-                    root.confirming = !root.confirming;
+                    name := LabeledField {
+                        init => { self.focus(); }
+                        caption: Shell.ru ? "Название" : "Name";
+                        value <=> NodesState.edit-name; editable: root.ready;
+                        hint: Shell.ru ? "Без изменений" : "Keep existing name";
+                    }
+                    HorizontalLayout {
+                        height: 55px; spacing: 12px;
+                        LabeledField {
+                            horizontal-stretch: 1; caption: Shell.ru ? "Сервер" : "Server";
+                            value <=> NodesState.edit-host; editable: root.ready; hint: "example.org";
+                        }
+                        LabeledField {
+                            width: 110px; caption: Shell.ru ? "Порт" : "Port";
+                            value <=> NodesState.edit-port; editable: root.ready;
+                        }
+                    }
+                    EditorGroup {
+                        title: root.proxy ? (Shell.ru ? "ПРОКСИ" : "PROXY") : NodesState.protocol-title;
+                        fields: NodesState.protocol-fields; ready: root.ready; reveal: root.reveal; proxy: root.proxy;
+                    }
+                    if !root.proxy && NodesState.transport-fields.length > 0: EditorGroup {
+                        title: (Shell.ru ? "ТРАНСПОРТ: " : "TRANSPORT: ") + NodesState.transport-title;
+                        fields: NodesState.transport-fields; ready: root.ready; reveal: root.reveal;
+                    }
+                    if !root.proxy && NodesState.security-fields.length > 0: EditorGroup {
+                        title: NodesState.security-title; fields: NodesState.security-fields; ready: root.ready; reveal: root.reveal;
+                    }
+                    if !root.proxy: Small {
+                        height: 34px; wrap: word-wrap; min-width: 0px;
+                        text: Shell.ru ? "Протокол, транспорт и тип шифрования здесь не меняются — для этого вставьте новую ссылку."
+                            : "The protocol, transport and encryption type cannot be changed here — paste a new link for that.";
+                    }
+                    EditorCheck {
+                        enabled: root.ready; checked <=> root.reveal;
+                        caption: Shell.ru ? "Показать пароли и ключи" : "Show passwords and keys";
+                    }
+                    if NodesState.has-link: Small {
+                        height: 20px; text: Shell.ru ? "Изменения, кроме переименования, удалят исходную ссылку."
+                            : "Any change except renaming removes the original link.";
+                    }
+                    if NodesState.has-link: HorizontalLayout {
+                        height: 40px; spacing: 8px;
+                        Label {
+                            horizontal-stretch: 1; font-size: 13px;
+                            color: root.confirming ? #fbbf24 : #8a90a8;
+                            text: root.confirming ? (Shell.ru ? "Ссылка содержит ключи доступа!" : "Link contains credentials!")
+                                : root.copied ? (Shell.ru ? "Скопировано" : "Copied")
+                                : (Shell.ru ? "Исходная ссылка  ••••••" : "Original link  ••••••");
+                        }
+                        if root.confirming: Button {
+                            ghost: true; caption: Shell.ru ? "Отмена" : "Cancel";
+                            activated => { root.confirming = false; }
+                        }
+                        Button {
+                            enabled: root.ready;
+                            caption: root.confirming ? (Shell.ru ? "Копировать" : "Confirm copy")
+                                : (Shell.ru ? "Копировать…" : "Copy link…");
+                            activated => {
+                                if root.confirming {
+                                    clipboard.text = NodesState.original-link();
+                                    if clipboard.text != "" {
+                                        clipboard.select-all();
+                                        clipboard.copy();
+                                        clipboard.text = "";
+                                        root.copied = true;
+                                    }
+                                }
+                                root.confirming = !root.confirming;
+                            }
+                        }
+                    }
                 }
             }
-        }
-        Rectangle { vertical-stretch: 1; }
-        Label {
-            height: 24px; color: #f87171; font-size: 13px;
-            text: NodesState.edit-error == "stale" ? (Shell.ru ? "Сервер изменён или удалён. Откройте его заново." : "Server changed or removed. Reopen the editor.")
-                : NodesState.edit-error == "port" ? (Shell.ru ? "Укажите порт от 1 до 65535." : "Enter a port from 1 to 65535.")
-                : NodesState.edit-error == "host" ? (Shell.ru ? "Укажите домен или IP без порта." : "Enter a hostname or IP without a port.")
-                : NodesState.edit-error == "sni" ? (Shell.ru ? "Проверьте SNI." : "Check the SNI hostname.")
-                : NodesState.edit-error == "name" ? (Shell.ru ? "Укажите название без ссылок или данных входа." : "Enter a name without links or credentials.") : "";
-        }
-        HorizontalLayout {
-            height: 36px; spacing: 10px; alignment: end;
-            Button {
-                ghost: true; caption: Shell.ru ? "Отмена" : "Cancel";
-                enabled: !Shell.busy;
-                activated => { NodesState.close-editor(); }
+
+            if NodesState.edit-error != "": Label {
+                height: 24px; color: #f87171; font-size: 13px;
+                text: NodesState.edit-error == "stale" ? (Shell.ru ? "Сервер изменён или удалён. Откройте его заново." : "Server changed or removed. Reopen the editor.")
+                    : NodesState.edit-error == "port" ? (Shell.ru ? "Укажите порт от 1 до 65535." : "Enter a port from 1 to 65535.")
+                    : NodesState.edit-error == "host" ? (Shell.ru ? "Укажите домен или IP без порта." : "Enter a hostname or IP without a port.")
+                    : NodesState.edit-error == "sni" ? (Shell.ru ? "Проверьте SNI." : "Check the SNI hostname.")
+                    : NodesState.edit-error == "name" ? (Shell.ru ? "Укажите название без ссылок или данных входа." : "Enter a name without links or credentials.")
+                    : NodesState.edit-error == "number" ? (Shell.ru ? "Введите целое число от 0 до 4294967295." : "Enter a whole number from 0 to 4294967295.")
+                    : NodesState.edit-error == "reserved" ? (Shell.ru ? "Reserved: укажите байты от 0 до 255 через запятую." : "Reserved: enter comma-separated bytes from 0 to 255.")
+                    : (Shell.ru ? "Проверьте значения полей." : "Check the field values.");
             }
-            Button {
-                primary: true; caption: Shell.ru ? "Сохранить" : "Save";
-                enabled: root.ready && !root.confirming;
-                activated => { NodesState.save-editor(); }
+            HorizontalLayout {
+                height: 36px; spacing: 10px; alignment: end;
+                Button {
+                    ghost: true; caption: Shell.ru ? "Отмена" : "Cancel";
+                    enabled: !Shell.busy;
+                    activated => { NodesState.close-editor(); }
+                }
+                Button {
+                    primary: true; caption: Shell.ru ? "Сохранить" : "Save";
+                    enabled: root.ready && !root.confirming;
+                    activated => { NodesState.save-editor(); }
+                }
             }
         }
     }
@@ -572,6 +711,7 @@ export component Nodes inherits Rectangle {
     private property <bool> deleting-sub;
     private property <string> delete-name;
     function confirm-remove(id: string, name: string, subscription: bool) {
+        if NodesState.edit-id != "" { return; }
         root.deleting-sub = subscription;
         root.delete-name = name;
         NodesState.delete-id = id;
@@ -645,8 +785,8 @@ export component Nodes inherits Rectangle {
     }
     if NodesState.delete-id != "" || NodesState.edit-id != "": Rectangle {
         background: #05060ab8;
-        TouchArea {}
-        if NodesState.edit-id != "": ProfileEditor { width: 620px; height: min(parent.height, 420px); }
+        TouchArea { clicked => { if NodesState.edit-id != "" && !Shell.busy { NodesState.close-editor(); } } }
+        if NodesState.edit-id != "": ProfileEditor { width: min(620px, parent.width); height: min(parent.height, max(340px, self.ideal-height)); }
         if NodesState.delete-id != "": Panel {
             width: 420px; height: 154px;
             VerticalLayout {

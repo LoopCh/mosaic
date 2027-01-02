@@ -1,0 +1,97 @@
+import { Shell, Action, Panel, Label, EngineRow } from "common.slint";
+import { ScrollView } from "std-widgets.slint";
+import { NodesState } from "nodes.slint";
+
+component Info inherits HorizontalLayout {
+    in property <string> field;
+    in property <string> value;
+    spacing: 12px;
+    Label { width: 82px; text: root.field; font-size: 13px; color: #8a90a8; vertical-alignment: top; }
+    Text {
+        horizontal-stretch: 1; min-width: 0px; font-size: 13px; color: #e8eaf4;
+        wrap: char-wrap; text: root.value;
+    }
+}
+
+component EngineCard inherits Panel {
+    in property <EngineRow> item;
+    VerticalLayout {
+        padding: 20px; spacing: 10px; alignment: start;
+        HorizontalLayout {
+            height: 28px; spacing: 10px;
+            Image { source: @image-url("icons/engines.svg"); width: 22px; colorize: root.item.kind == "xray" ? #ac98ff : #44d9ad; }
+            Label { horizontal-stretch: 1; text: root.item.name; font-size: 18px; font-weight: 650; }
+            Label {
+                text: root.item.path == "" ? (Shell.ru ? "не найден" : "not found")
+                    : root.item.running ? (Shell.ru ? "работает" : "running") : (Shell.ru ? "остановлен" : "stopped");
+                color: root.item.path == "" ? #f87171 : root.item.running ? #34d399 : #8a90a8; font-size: 13px;
+            }
+        }
+        Info { field: Shell.ru ? "Файл" : "File"; value: root.item.path != "" ? root.item.path
+            : (Shell.ru ? "Проверьте папку engines" : "Check the engines folder"); }
+        Info { field: Shell.ru ? "Версия" : "Version"; value: root.item.version == "" ? "—" : root.item.version; }
+        Info { field: Shell.ru ? "Узлов" : "Nodes";
+            value: (Shell.ru ? "поддерживает " : "supports ") + root.item.supported + (Shell.ru ? " из " : " of ") + NodesState.total
+                + (root.item.running ? (Shell.ru ? ", обслуживает " : ", serving ") + root.item.nodes : ""); }
+        Info { field: "PID"; value: root.item.pids != "" ? root.item.pids : "—"; }
+        if root.item.checked: Rectangle { height: 1px; background: #ffffff12; }
+        if root.item.checked: HorizontalLayout {
+            spacing: 8px;
+            Label {
+                font-size: 13px; horizontal-stretch: 1; min-width: 0px; wrap: char-wrap;
+                color: root.item.error != "" ? #ff9aab : #bac1da;
+                text: root.item.error != "" ? root.item.error : root.item.latest != "" ?
+                    (Shell.ru ? "Новая версия " : "New version ") + root.item.latest :
+                    (Shell.ru ? "✓ Актуальная версия" : "✓ Up to date");
+            }
+            if root.item.latest != "": Action {
+                width: 108px; height: 36px; primary: true; enabled: !Shell.busy;
+                caption: Shell.ru ? "Обновить" : "Update";
+                activated => { Shell.engine-action = root.item.kind; }
+            }
+        }
+    }
+}
+
+export component EngineActions inherits HorizontalLayout {
+    spacing: 10px;
+    if Shell.updated: Action {
+        width: 222px; enabled: !Shell.busy;
+        caption: Shell.ru ? "Вернуть встроенные версии" : "Restore bundled versions";
+        activated => { Shell.engine-action = "reset_engines"; }
+    }
+    if Shell.updatable: Action {
+        width: 192px; enabled: !Shell.busy;
+        caption: Shell.ru ? "Проверить обновления" : "Check for updates";
+        activated => { Shell.command("check_engine_updates"); }
+    }
+}
+
+export component Engines inherits Rectangle {
+    scroll := ScrollView {
+        content-width: self.visible-width; content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width - 10px; height: self.preferred-height; spacing: 18px;
+            Text {
+                font-size: 14px; color: #8a90a8; wrap: word-wrap;
+                text: (Shell.ru ? "Каждый движок работает в отдельном процессе с локальным входом для каждого узла. Маршрут выбирает Mosaic."
+                    : "Each engine runs in a separate process with a local inbound per node. Mosaic handles routing.")
+                    + (Shell.updatable ? (Shell.ru ? " Mosaic проверяет контрольную сумму обновления, тестирует его на ваших узлах и при сбое возвращает прежнюю версию."
+                    : " Mosaic verifies update checksums, tests your nodes and rolls back failed updates.") : "");
+            }
+            if Shell.engine-action != "": HorizontalLayout {
+                spacing: 10px;
+                Label { horizontal-stretch: 1; wrap: word-wrap; font-size: 14px;
+                    text: Shell.engine-action == "reset_engines" ? (Shell.ru ? "Удалить обновления и вернуть встроенные версии?" : "Remove updates and restore bundled engines?")
+                        : (Shell.ru ? "Обновить " : "Update ") + Shell.engine-action + (Shell.ru ? "? VPN может перезапуститься." : "? VPN may restart."); }
+                Action { width: 104px; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { Shell.engine-action = ""; } }
+                Action { width: 120px; primary: true; enabled: !Shell.busy; caption: Shell.ru ? "Продолжить" : "Continue";
+                    activated => { Shell.command(Shell.engine-action); Shell.engine-action = ""; } }
+            }
+            HorizontalLayout {
+                spacing: 16px;
+                for engine in Shell.engines: EngineCard { item: engine; horizontal-stretch: 1; min-width: 0px; }
+            }
+        }
+    }
+}

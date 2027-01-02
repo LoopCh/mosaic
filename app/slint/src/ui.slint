@@ -1,10 +1,10 @@
-import { Shell, Action, Label, Panel, RouteRow } from "common.slint";
+import { Shell, Action, Label, Panel, EngineRow, RouteRow } from "common.slint";
 import { RuleDialog, Connections, TrafficState, TrafficRow } from "connections.slint";
-import { ScrollView } from "std-widgets.slint";
-export { Shell, TrafficState, TrafficRow, RouteRow }
+import { ScrollView, Palette } from "std-widgets.slint";
+export { Shell, TrafficState, TrafficRow, EngineRow, RouteRow }
 import { NodeSheet, NodesActions, Nodes, NodesState, ServerRow, SubscriptionRow } from "nodes.slint";
 import { Rules, SettingsPage, ConfigState, ConfigRule, ConfigOption } from "config.slint";
-import { SiteCheck, Logs, MonitorState, MonitorRow } from "monitor.slint";
+import { SiteCheck, Logs, LogActions, MonitorState, MonitorRow } from "monitor.slint";
 export { NodesState, ConfigState, MonitorState, ServerRow, SubscriptionRow, ConfigRule, ConfigOption, MonitorRow }
 
 import { Home } from "home.slint";
@@ -14,33 +14,10 @@ component Nav inherits Action {
     selected: Shell.page == target;
     activated => { Shell.page = target; }
 }
-component Engines inherits VerticalLayout {
-    spacing: 12px;
-    property <string> pending;
-    for kind in ["xray", "singbox"]: Panel {
-        height: 86px;
-        HorizontalLayout {
-            padding: 16px; spacing: 12px;
-            Image { source: @image-url("icons/engines.svg"); width: 26px; colorize: kind == "xray" ? #ac98ff : #44d9ad; }
-            Label { text: kind == "xray" ? Shell.xray : Shell.singbox; horizontal-stretch: 1; }
-            if Shell.updatable: Action { glyph: @image-url("icons/refresh.svg"); width: 150px; enabled: !Shell.busy; caption: Shell.ru ? "Обновить" : "Update"; activated => { root.pending = kind; } }
-        }
-    }
-    HorizontalLayout { height: 40px; spacing: 12px;
-        Action { caption: Shell.ru ? "Версии" : "Versions"; enabled: !Shell.busy; activated => { Shell.command("engine_versions"); } }
-        Action { caption: Shell.ru ? "Проверить обновления" : "Check for updates"; enabled: !Shell.busy; activated => { Shell.command("check_engine_updates"); } }
-        if Shell.updated: Action { caption: Shell.ru ? "Вернуть встроенные" : "Use bundled"; enabled: !Shell.busy; activated => { root.pending = "reset_engines"; } }
-    }
-    if root.pending != "": HorizontalLayout { height: 48px; spacing: 8px;
-        Label { text: root.pending + (Shell.ru ? ": возможен перезапуск VPN" : ": VPN may restart"); horizontal-stretch: 1; }
-        Action { width: 120px; primary: true; caption: Shell.ru ? "Продолжить" : "Continue"; enabled: !Shell.busy; activated => { Shell.command(root.pending); root.pending = ""; } }
-        Action { width: 100px; caption: Shell.ru ? "Отмена" : "Cancel"; activated => { root.pending = ""; } }
-    }
-    Label { text: Shell.versions; wrap: word-wrap; }
-    Rectangle { vertical-stretch: 1; }
-}
+import { EngineActions, Engines } from "engines.slint";
 export component Dashboard inherits Window {
-    title: "Mosaic · Slint 0.15.3 Beta";
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    title: "Mosaic · Slint 0.15.4 Beta";
     icon: @image-url("../../src-tauri/icons/128x128.png");
     background: #0a0c13;
     preferred-width: 1180px; preferred-height: 760px;
@@ -87,7 +64,7 @@ export component Dashboard inherits Window {
                         Rectangle { width: 10px; Rectangle { y: (parent.height - 10px) / 2; height: 10px; background: Shell.connecting ? #38bdf8 : Shell.tint; border-radius: 5px; } }
                         VerticalLayout {
                             Label { text: Shell.connecting ? Shell.progress : Shell.status; font-size: 14px; min-width: 0px; }
-                            Label { text: Shell.connected ? Shell.node : "Mosaic 0.15.3 beta"; color: #8a90a8; font-size: 12px; min-width: 0px; }
+                            Label { text: Shell.connected ? Shell.node : "Mosaic 0.15.4 beta"; color: #8a90a8; font-size: 12px; min-width: 0px; }
                         }
                     }
                 }
@@ -99,6 +76,8 @@ export component Dashboard inherits Window {
                 height: 36px; spacing: 12px;
                 Label { horizontal-stretch: 1; text: root.heading; font-size: 24px; font-weight: 650; }
                 if Shell.page == "nodes": NodesActions {}
+                if Shell.page == "engines": EngineActions {}
+                if Shell.page == "logs": LogActions {}
             }
             Rectangle {
                 vertical-stretch: 1;
@@ -128,6 +107,29 @@ export component Dashboard inherits Window {
     }
     if NodesState.picking: NodeSheet {}
     if TrafficState.open: RuleDialog {}
+    if Shell.pending-mode != "": Rectangle {
+        background: #050611c9;
+        TouchArea { clicked => { Shell.pending-mode = ""; } }
+        Panel {
+            width: 470px; height: 224px; background: #191c2d;
+            TouchArea {}
+            VerticalLayout {
+                padding: 24px; spacing: 12px;
+                Label { text: Shell.ru ? "Сменить режим?" : "Change mode?"; font-weight: 700; font-size: 21px; }
+                Label {
+                    wrap: word-wrap; color: #b7bfd8;
+                    text: (Shell.ru ? "VPN перезапустится. " : "The VPN will restart. ") +
+                        (Shell.pending-mode == "tun" ? (Shell.ru ? "Включится TUN. Могут потребоваться дополнительные права." : "TUN may require additional permissions.")
+                        : Shell.pending-mode == "proxy" ? (Shell.ru ? "Через Mosaic пойдут только приложения, настроенные на локальный прокси." : "Only apps configured to use the local proxy will use Mosaic.")
+                        : (Shell.ru ? "Трафик приложений без поддержки системного прокси может идти напрямую." : "Apps that ignore the system proxy may connect directly."));
+                }
+                HorizontalLayout { height: 40px; spacing: 12px;
+                    Action { caption: Shell.ru ? "Отмена" : "Cancel"; activated => { Shell.pending-mode = ""; } }
+                    Action { primary: true; enabled: !Shell.busy; caption: Shell.ru ? "Сменить режим" : "Change mode"; activated => { Shell.command(Shell.pending-mode); Shell.pending-mode = ""; } }
+                }
+            }
+        }
+    }
     if Shell.confirm-quit: Rectangle {
         background: #050611c9;
         TouchArea { clicked => { Shell.confirm-quit = false; } }

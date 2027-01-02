@@ -5,7 +5,7 @@ use mosaic_core::{
 };
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use std::{net::IpAddr, rc::Rc};
+use std::{collections::HashMap, net::IpAddr, rc::Rc};
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(rows)).into()
@@ -98,6 +98,11 @@ impl Targets {
 fn refresh_rules(ui: &Dashboard, snap: &Snapshot) {
     let state = ui.global::<ConfigState>();
     let saved = (&snap.rules, &snap.settings.final_target);
+    let saved_json = json!({"rules":saved.0, "final_target":saved.1}).to_string();
+    if state.get_saved().as_str() != saved_json {
+        state.invoke_clear_result();
+        state.set_saved(saved_json.into());
+    }
     // Resolve the previous indices before changing the node list. A removed node
     // remains an explicit missing target until the user chooses a replacement.
     let pending = state.get_rules_dirty().then(|| draft(&state));
@@ -111,6 +116,12 @@ fn refresh_rules(ui: &Dashboard, snap: &Snapshot) {
         targets.ru.push(label);
     }
     let known = targets.ids.len() as i32;
+    state.set_known(known);
+    state.set_geoip(snap.geoip_file.is_some());
+    state.set_geosite(snap.geosite_file.is_some());
+    state.set_linux(snap.platform == "linux");
+    state.set_admin(snap.is_admin);
+    state.set_directory(snap.data_dir.as_str().into());
     // Keep saved indices stable for Revert, including previously missing nodes.
     let (original, default_target) = targets.rows(saved.0, saved.1);
     let base = targets.clone();
@@ -118,7 +129,40 @@ fn refresh_rules(ui: &Dashboard, snap: &Snapshot) {
     targets.install(&state);
     state.set_rules(model(active));
     state.set_fallback(fallback);
-    state.set_rules_dirty(current != saved);
+    let baseline = (saved.0.clone(), saved.1.clone());
+    let weak = ui.as_weak();
+    state.on_review(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let state = ui.global::<ConfigState>();
+        let (mut rules, last) = draft(&state);
+        for rule in &mut rules {
+            rule.value = rule.value.trim().into();
+        }
+        state.set_rules_dirty(
+            last != baseline.1
+                || rules.len() != baseline.0.len()
+                || rules.iter().zip(&baseline.0).any(|(a, b)| {
+                    a.kind != b.kind
+                        || a.enabled != b.enabled
+                        || a.target != b.target
+                        || a.value != b.value.trim()
+                }),
+        );
+        let ru = ui.global::<Shell>().get_ru();
+        let invalid: Vec<_> = rules.iter().map(|r| !valid_rule(r)).collect();
+        let notes = rule_notes(&rules, &invalid, ru);
+        state.set_errors(invalid.iter().filter(|v| **v).count() as i32);
+        state.set_invalid(model(invalid));
+        state.set_notes(model(notes));
+        state.set_missing(
+            state.get_fallback() >= known
+                || state
+                    .get_rules()
+                    .iter()
+                    .any(|r| r.active && r.target >= known),
+        );
+    });
+    state.invoke_review();
     let weak = ui.as_weak();
     state.on_reset_rules(move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -126,6 +170,7 @@ fn refresh_rules(ui: &Dashboard, snap: &Snapshot) {
         state.set_rules(model(original.clone()));
         state.set_fallback(default_target);
         state.set_rules_dirty(false);
+        state.invoke_review();
         state.set_profile_status("".into());
         state.invoke_clear_result();
     });
@@ -160,6 +205,178 @@ fn refresh_rules(ui: &Dashboard, snap: &Snapshot) {
     });
 }
 
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Condition {
+    Name(String),
+    Port(u16, u16),
+    Network(u8, u8, u128),
+}
+
+fn condition(kind: RuleKind, token: &str) -> Option<Condition> {
+    Some(match kind {
+        RuleKind::Port => {
+            let (lo, hi) = token.split_once('-').unwrap_or((token, token));
+            let (lo, hi) = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+            if lo > hi {
+                return None;
+            }
+            Condition::Port(lo, hi)
+        }
+        RuleKind::IpCidr => {
+            let mut parts = token.splitn(2, '/');
+            let (bits, ip) = match parts.next()?.trim().parse::<IpAddr>().ok()? {
+                IpAddr::V4(v) => (32u8, u32::from(v) as u128),
+                IpAddr::V6(v) => (128u8, u128::from(v)),
+            };
+            let prefix = match parts.next() {
+                Some(n) => n.trim().parse::<u8>().ok()?,
+                None => bits,
+            };
+            if prefix > bits {
+                return None;
+            }
+            Condition::Network(
+                bits,
+                prefix,
+                ip.checked_shr((bits - prefix).into()).unwrap_or(0),
+            )
+        }
+        RuleKind::DomainSuffix => {
+            Condition::Name(token.trim_start_matches('.').to_ascii_lowercase())
+        }
+        RuleKind::Geoip | RuleKind::Geosite => Condition::Name(token.into()),
+        _ => Condition::Name(token.to_ascii_lowercase()),
+    })
+}
+
+// Keep the first owner of each condition; only warn when all tokens are covered.
+fn rule_notes(rules: &[Rule], invalid: &[bool], ru: bool) -> Vec<SharedString> {
+    let mut exact = HashMap::new();
+    let mut names = HashMap::new();
+    let mut networks = HashMap::new();
+    let mut ports = Vec::<(u16, u16, usize)>::new();
+    rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if invalid[i] {
+                let empty = r.value.split(',').all(|v| v.trim().is_empty());
+                return match (empty, r.kind, ru) {
+                    (true, _, true) => "Введите условие правила",
+                    (true, _, false) => "Enter a condition for this rule",
+                    (_, RuleKind::Port, true) => "Порт 0–65535 или диапазон, например 8000-8080",
+                    (_, RuleKind::Port, false) => "Use ports 0–65535 or a range such as 8000-8080",
+                    (_, RuleKind::IpCidr, true) => {
+                        "Укажите IPv4, IPv6 или подсеть, например 192.0.2.0/24"
+                    }
+                    (_, RuleKind::IpCidr, false) => {
+                        "Enter IPv4, IPv6 or a subnet such as 192.0.2.0/24"
+                    }
+                    (_, _, true) => "Проверьте значение и маршрут",
+                    _ => "Check the value and target",
+                }
+                .into();
+            }
+            if !r.enabled {
+                return SharedString::default();
+            }
+            let kind = r.kind.label();
+            let mut tokens: Vec<_> = r
+                .value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| condition(r.kind, s))
+                .collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            let first = *exact
+                .entry((kind, &r.target, tokens.clone()))
+                .or_insert(i + 1);
+            if first != i + 1 {
+                return format!(
+                    "{} #{first}",
+                    if ru {
+                        "Повтор правила"
+                    } else {
+                        "Duplicates rule"
+                    }
+                )
+                .into();
+            }
+            let owners: Vec<Option<usize>> = tokens
+                .iter()
+                .map(|token| match token {
+                    Condition::Port(a, b) => ports
+                        .iter()
+                        .find(|(lo, hi, _)| lo <= a && hi >= b)
+                        .map(|p| p.2),
+                    Condition::Network(bits, len, ip) => (0..=*len).find_map(|p| {
+                        networks
+                            .get(&(*bits, p, ip.checked_shr((*len - p).into()).unwrap_or(0)))
+                            .copied()
+                    }),
+                    Condition::Name(name) => {
+                        let mut owner = names.get(&(kind, name.clone())).copied();
+                        if name.len() <= 253
+                            && matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix)
+                        {
+                            let mut suffix = name.as_str();
+                            while owner.is_none() && !suffix.is_empty() {
+                                owner = names.get(&("domain_suffix", suffix.to_owned())).copied();
+                                let Some((_, rest)) = suffix.split_once('.') else {
+                                    break;
+                                };
+                                suffix = rest;
+                            }
+                        }
+                        owner
+                    }
+                })
+                .collect();
+            if owners.iter().all(Option::is_some) {
+                if let Some(first) = owners
+                    .first()
+                    .copied()
+                    .flatten()
+                    .filter(|v| owners.iter().all(|o| *o == Some(*v)))
+                {
+                    return format!(
+                        "{} #{first}",
+                        if ru {
+                            "Раньше сработает правило"
+                        } else {
+                            "Matched first by rule"
+                        }
+                    )
+                    .into();
+                }
+                return if ru {
+                    "Трафик уже охвачен правилами выше"
+                } else {
+                    "Earlier rules cover all this traffic"
+                }
+                .into();
+            }
+            for (token, owner) in tokens.into_iter().zip(owners) {
+                if owner.is_some() {
+                    continue;
+                }
+                match token {
+                    Condition::Port(lo, hi) => ports.push((lo, hi, i + 1)),
+                    Condition::Network(bits, len, n) => {
+                        networks.insert((bits, len, n), i + 1);
+                    }
+                    Condition::Name(name) => {
+                        names.insert((kind, name), i + 1);
+                    }
+                }
+            }
+            SharedString::default()
+        })
+        .collect()
+}
+
 fn valid_target(target: &str) -> bool {
     matches!(target, "proxy" | "direct" | "block")
         || target.strip_prefix("node:").is_some_and(|id| {
@@ -179,21 +396,8 @@ pub(super) fn valid_rule(rule: &Rule) -> bool {
         .peekable();
     parts.peek().is_some()
         && (!rule.enabled
-            || parts.all(|value| match rule.kind {
-                RuleKind::Port => {
-                    let (lo, hi) = value.split_once('-').unwrap_or((value, value));
-                    matches!((lo.trim().parse::<u16>(), hi.trim().parse::<u16>()),
-                (Ok(first), Ok(last)) if first <= last)
-                }
-                RuleKind::IpCidr => {
-                    let Some((addr, prefix)) = value.split_once('/') else {
-                        return value.parse::<IpAddr>().is_ok();
-                    };
-                    matches!((addr.trim().parse::<IpAddr>(), prefix.trim().parse::<u8>()),
-                (Ok(ip), Ok(bits)) if bits <= if ip.is_ipv4() { 32 } else { 128 })
-                }
-                _ => true,
-            }))
+            || !matches!(rule.kind, RuleKind::Port | RuleKind::IpCidr)
+            || parts.all(|value| condition(rule.kind, value).is_some()))
 }
 
 fn validate_rules(rules: &[Rule], last: &str, ru: bool) -> Result<(), String> {
@@ -298,11 +502,90 @@ fn decode_profile(text: &str, ru: bool) -> Result<(Vec<Rule>, String), String> {
     Ok((rules, last))
 }
 
-fn preview_text(result: Value, ru: bool) -> (String, i32) {
+fn source_text(index: &str, kind: &str, value: &str, ru: bool) -> String {
+    let label = match kind {
+        "domain" => {
+            if ru {
+                "Домен"
+            } else {
+                "Domain"
+            }
+        }
+        "domain_suffix" => {
+            if ru {
+                "Суффикс"
+            } else {
+                "Suffix"
+            }
+        }
+        "domain_keyword" => {
+            if ru {
+                "Подстрока"
+            } else {
+                "Keyword"
+            }
+        }
+        "process_name" => {
+            if ru {
+                "Процесс"
+            } else {
+                "Process"
+            }
+        }
+        "port" => {
+            if ru {
+                "Порт"
+            } else {
+                "Port"
+            }
+        }
+        "ip_cidr" => "IP / CIDR",
+        "geoip" => "GeoIP",
+        "geosite" => "GeoSite",
+        _ => kind,
+    };
+    let short: String = value.chars().take(36).collect();
+    format!(
+        "{index} · {label} · {short}{}",
+        if short.len() < value.len() { "…" } else { "" }
+    )
+}
+
+fn recorded_route(bridge: &Bridge, id: &str, ru: bool) -> Option<String> {
+    let id = id.parse::<u64>().ok()?;
+    let row = bridge.ctl.connections().into_iter().find(|r| r.id == id)?;
+    let source = if row.rule == "final" {
+        if ru {
+            "По умолчанию"
+        } else {
+            "Default"
+        }
+        .to_owned()
+    } else {
+        let mut parts = row.rule.splitn(3, ' ');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(i), Some(k), Some(v)) if i.starts_with('#') => source_text(i, k, v, ru),
+            _ => row.rule.clone(),
+        }
+    };
+    let target = match row.outbound.as_str() {
+        "direct" if ru => "Напрямую",
+        "block" if ru => "Блокировать",
+        other => other,
+    };
+    Some(format!("{source} → {target}"))
+}
+
+fn preview_text(result: Value, rules: &Value, ru: bool) -> (String, i32) {
     let outcome = &result["outcome"];
     let matched = outcome["rule_index"].as_i64().unwrap_or(-1) as i32;
-    let source = if matched >= 0 {
-        format!("#{}", matched + 1)
+    let source = if let Some(rule) = rules.get(matched as usize) {
+        source_text(
+            &format!("#{}", matched + 1),
+            rule["kind"].as_str().unwrap_or_default(),
+            rule["value"].as_str().unwrap_or_default(),
+            ru,
+        )
     } else if ru {
         "По умолчанию".into()
     } else {
@@ -312,31 +595,34 @@ fn preview_text(result: Value, ru: bool) -> (String, i32) {
         Some("node") => outcome["node"].as_str().unwrap_or("—"),
         Some("unavailable") => {
             if ru {
-                "Сервер недоступен"
+                "Блокировка: узел недоступен"
             } else {
-                "Node unavailable"
+                "Blocked: node unavailable"
             }
         }
         Some("direct") if ru => "Напрямую",
         Some("block") if ru => "Блокировать",
         Some("proxy") if ru => "Прокси",
+        Some("direct") => "Direct",
+        Some("block") => "Block",
+        Some("proxy") => "Proxy",
         Some(other) => other,
         None => "",
     };
     let mut text = if outcome.is_null() {
         if ru {
-            "Нужен ответ DNS".into()
+            "Для IP-правила нужен DNS. Введите IP назначения.".into()
         } else {
-            "DNS resolution needed".into()
+            "An IP rule needs DNS. Enter the destination IP.".into()
         }
     } else {
         format!("{source} → {target}")
     };
     if result["needs_application"] == true {
         text.push_str(if ru {
-            " · Укажите процесс"
+            " · Процесс может изменить маршрут"
         } else {
-            " · Specify a process"
+            " · An application rule may match first"
         });
     }
     if let Some(warnings) = result["geo_warnings"].as_array() {
@@ -395,6 +681,12 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
             ("ru", "Русский", "Русский"),
         ],
     );
+    add(
+        "close_to_tray",
+        "Close to tray",
+        "Сворачивать в трей при закрытии",
+        &[],
+    );
     if matches!(platform, "linux" | "windows") {
         add(
             "autostart",
@@ -404,19 +696,12 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
         );
     }
     add(
-        "close_to_tray",
-        "Close to tray",
-        "Сворачивать в трей при закрытии",
-        &[],
-    );
-    add(
         "check_updates",
         "Check for updates",
         "Проверять обновления",
         &[],
     );
 
-    add("mode", "Connection mode", "Режим подключения", MODES);
     add(
         "auto_connect",
         "Connect on launch",
@@ -431,6 +716,7 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
         "Режим автоподключения",
         &startup,
     );
+    add("mode", "Connection mode", "Режим подключения", MODES);
     add("listen_port", "Proxy port", "Порт прокси", &[]);
     add(
         "allow_lan",
@@ -453,11 +739,19 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
         &[],
     );
     add("block_quic", "Block QUIC", "Блокировать QUIC", &[]);
-    if platform == "windows" {
+    if matches!(platform, "windows" | "linux") {
         add(
             "dns_leak_protection",
-            "DNS leak protection",
-            "Защита от утечек DNS",
+            if platform == "linux" {
+                "Verify DNS in TUN"
+            } else {
+                "DNS leak protection"
+            },
+            if platform == "linux" {
+                "Проверять DNS в TUN"
+            } else {
+                "Защита от утечек DNS"
+            },
             &[],
         );
     }
@@ -469,14 +763,13 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
             &[],
         );
     }
-    add("direct_dns", "Direct DNS", "Прямой DNS", &[]);
     add("remote_dns", "DNS through proxy", "DNS через прокси", &[]);
     add(
         "domain_strategy",
         "IP rules for domains",
         "IP-правила для доменов",
         &[
-            ("as_is", "Never resolve", "Не разрешать"),
+            ("as_is", "Don’t look up (faster)", "Не запрашивать IP"),
             (
                 "ip_if_non_match",
                 "Resolve if unmatched",
@@ -494,17 +787,23 @@ fn settings_rows(settings: &Value, platform: &str) -> Vec<ConfigOption> {
         ],
     );
 
+    add("direct_dns", "Direct DNS", "Прямой DNS", &[]);
+    add(
+        "sub_update_hours",
+        "Subscription refresh interval",
+        "Интервал обновления подписок",
+        &[
+            ("0", "Only manually", "Только вручную"),
+            ("6", "Every 6 hours", "Каждые 6 часов"),
+            ("12", "Every 12 hours", "Каждые 12 часов"),
+            ("24", "Once a day", "Раз в сутки"),
+        ],
+    );
     add("test_url", "Latency test URL", "URL проверки задержки", &[]);
     add(
         "user_agent",
         "Subscription user agent",
         "User-Agent подписок",
-        &[],
-    );
-    add(
-        "sub_update_hours",
-        "Subscription refresh interval",
-        "Интервал обновления подписок",
         &[],
     );
     add(
@@ -587,10 +886,18 @@ fn edited_settings(
             } else {
                 "Hours: integer ≥ 0"
             })?),
-            "test_url" | "direct_dns" | "remote_dns" => json!(value.trim()),
+            "test_url" | "user_agent" | "direct_dns" | "remote_dns" => json!(value.trim()),
             _ if row.toggle => json!(value == "true"),
             _ => json!(value),
         };
+    }
+    let url = settings["test_url"].as_str().unwrap_or_default();
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(if ru {
+            "URL проверки: http:// или https://"
+        } else {
+            "Test URL: use http:// or https://"
+        });
     }
     for key in ["direct_dns", "remote_dns"] {
         if !settings[key].as_str().is_some_and(valid_dns) {
@@ -616,8 +923,295 @@ fn edited_settings(
     Ok(settings)
 }
 
+// Region list from app/ui/i18n.js, display names from ICU (English / Russian).
+const COUNTRIES: &str = "AD|Andorra|Андорра
+AE|United Arab Emirates|ОАЭ
+AF|Afghanistan|Афганистан
+AG|Antigua & Barbuda|Антигуа и Барбуда
+AI|Anguilla|Ангилья
+AL|Albania|Албания
+AM|Armenia|Армения
+AO|Angola|Ангола
+AR|Argentina|Аргентина
+AS|American Samoa|Американское Самоа
+AT|Austria|Австрия
+AU|Australia|Австралия
+AW|Aruba|Аруба
+AX|Åland Islands|Аландские о-ва
+AZ|Azerbaijan|Азербайджан
+BA|Bosnia & Herzegovina|Босния и Герцеговина
+BB|Barbados|Барбадос
+BD|Bangladesh|Бангладеш
+BE|Belgium|Бельгия
+BF|Burkina Faso|Буркина-Фасо
+BG|Bulgaria|Болгария
+BH|Bahrain|Бахрейн
+BI|Burundi|Бурунди
+BJ|Benin|Бенин
+BL|St. Barthélemy|Сен-Бартелеми
+BM|Bermuda|Бермудские о-ва
+BN|Brunei|Бруней
+BO|Bolivia|Боливия
+BQ|Caribbean Netherlands|Бонэйр, Синт-Эстатиус и Саба
+BR|Brazil|Бразилия
+BS|Bahamas|Багамы
+BT|Bhutan|Бутан
+BW|Botswana|Ботсвана
+BY|Belarus|Беларусь
+BZ|Belize|Белиз
+CA|Canada|Канада
+CD|Congo - Kinshasa|Конго - Киншаса
+CF|Central African Republic|Центрально-Африканская Республика
+CG|Congo - Brazzaville|Конго - Браззавиль
+CH|Switzerland|Швейцария
+CI|Côte d’Ivoire|Кот-д’Ивуар
+CK|Cook Islands|о-ва Кука
+CL|Chile|Чили
+CM|Cameroon|Камерун
+CN|China|Китай
+CO|Colombia|Колумбия
+CR|Costa Rica|Коста-Рика
+CU|Cuba|Куба
+CV|Cape Verde|Кабо-Верде
+CW|Curaçao|Кюрасао
+CY|Cyprus|Кипр
+CZ|Czechia|Чехия
+DE|Germany|Германия
+DJ|Djibouti|Джибути
+DK|Denmark|Дания
+DM|Dominica|Доминика
+DO|Dominican Republic|Доминиканская Республика
+DZ|Algeria|Алжир
+EC|Ecuador|Эквадор
+EE|Estonia|Эстония
+EG|Egypt|Египет
+ER|Eritrea|Эритрея
+ES|Spain|Испания
+ET|Ethiopia|Эфиопия
+FI|Finland|Финляндия
+FJ|Fiji|Фиджи
+FK|Falkland Islands|Фолклендские о-ва
+FM|Micronesia|Федеративные Штаты Микронезии
+FO|Faroe Islands|Фарерские о-ва
+FR|France|Франция
+GA|Gabon|Габон
+GB|United Kingdom|Великобритания
+GD|Grenada|Гренада
+GE|Georgia|Грузия
+GF|French Guiana|Французская Гвиана
+GG|Guernsey|Гернси
+GH|Ghana|Гана
+GI|Gibraltar|Гибралтар
+GL|Greenland|Гренландия
+GM|Gambia|Гамбия
+GN|Guinea|Гвинея
+GP|Guadeloupe|Гваделупа
+GQ|Equatorial Guinea|Экваториальная Гвинея
+GR|Greece|Греция
+GT|Guatemala|Гватемала
+GU|Guam|Гуам
+GW|Guinea-Bissau|Гвинея-Бисау
+GY|Guyana|Гайана
+HK|Hong Kong SAR China|Гонконг (САР)
+HN|Honduras|Гондурас
+HR|Croatia|Хорватия
+HT|Haiti|Гаити
+HU|Hungary|Венгрия
+ID|Indonesia|Индонезия
+IE|Ireland|Ирландия
+IL|Israel|Израиль
+IM|Isle of Man|о-в Мэн
+IN|India|Индия
+IQ|Iraq|Ирак
+IR|Iran|Иран
+IS|Iceland|Исландия
+IT|Italy|Италия
+JE|Jersey|Джерси
+JM|Jamaica|Ямайка
+JO|Jordan|Иордания
+JP|Japan|Япония
+KE|Kenya|Кения
+KG|Kyrgyzstan|Киргизия
+KH|Cambodia|Камбоджа
+KI|Kiribati|Кирибати
+KM|Comoros|Коморы
+KN|St. Kitts & Nevis|Сент-Китс и Невис
+KP|North Korea|КНДР
+KR|South Korea|Республика Корея
+KW|Kuwait|Кувейт
+KY|Cayman Islands|о-ва Кайман
+KZ|Kazakhstan|Казахстан
+LA|Laos|Лаос
+LB|Lebanon|Ливан
+LC|St. Lucia|Сент-Люсия
+LI|Liechtenstein|Лихтенштейн
+LK|Sri Lanka|Шри-Ланка
+LR|Liberia|Либерия
+LS|Lesotho|Лесото
+LT|Lithuania|Литва
+LU|Luxembourg|Люксембург
+LV|Latvia|Латвия
+LY|Libya|Ливия
+MA|Morocco|Марокко
+MC|Monaco|Монако
+MD|Moldova|Молдова
+ME|Montenegro|Черногория
+MF|St. Martin|Сен-Мартен
+MG|Madagascar|Мадагаскар
+MH|Marshall Islands|Маршалловы о-ва
+MK|North Macedonia|Северная Македония
+ML|Mali|Мали
+MM|Myanmar (Burma)|Мьянма (Бирма)
+MN|Mongolia|Монголия
+MO|Macao SAR China|Макао (САР)
+MP|Northern Mariana Islands|Северные Марианские о-ва
+MQ|Martinique|Мартиника
+MR|Mauritania|Мавритания
+MS|Montserrat|Монтсеррат
+MT|Malta|Мальта
+MU|Mauritius|Маврикий
+MV|Maldives|Мальдивы
+MW|Malawi|Малави
+MX|Mexico|Мексика
+MY|Malaysia|Малайзия
+MZ|Mozambique|Мозамбик
+NA|Namibia|Намибия
+NC|New Caledonia|Новая Каледония
+NE|Niger|Нигер
+NF|Norfolk Island|о-в Норфолк
+NG|Nigeria|Нигерия
+NI|Nicaragua|Никарагуа
+NL|Netherlands|Нидерланды
+NO|Norway|Норвегия
+NP|Nepal|Непал
+NR|Nauru|Науру
+NU|Niue|Ниуэ
+NZ|New Zealand|Новая Зеландия
+OM|Oman|Оман
+PA|Panama|Панама
+PE|Peru|Перу
+PF|French Polynesia|Французская Полинезия
+PG|Papua New Guinea|Папуа — Новая Гвинея
+PH|Philippines|Филиппины
+PK|Pakistan|Пакистан
+PL|Poland|Польша
+PM|St. Pierre & Miquelon|Сен-Пьер и Микелон
+PR|Puerto Rico|Пуэрто-Рико
+PS|Palestinian Territories|Палестинские территории
+PT|Portugal|Португалия
+PW|Palau|Палау
+PY|Paraguay|Парагвай
+QA|Qatar|Катар
+RE|Réunion|Реюньон
+RO|Romania|Румыния
+RS|Serbia|Сербия
+RU|Russia|Россия
+RW|Rwanda|Руанда
+SA|Saudi Arabia|Саудовская Аравия
+SB|Solomon Islands|Соломоновы о-ва
+SC|Seychelles|Сейшельские о-ва
+SD|Sudan|Судан
+SE|Sweden|Швеция
+SG|Singapore|Сингапур
+SI|Slovenia|Словения
+SK|Slovakia|Словакия
+SL|Sierra Leone|Сьерра-Леоне
+SM|San Marino|Сан-Марино
+SN|Senegal|Сенегал
+SO|Somalia|Сомали
+SR|Suriname|Суринам
+SS|South Sudan|Южный Судан
+ST|São Tomé & Príncipe|Сан-Томе и Принсипи
+SV|El Salvador|Сальвадор
+SX|Sint Maarten|Синт-Мартен
+SY|Syria|Сирия
+SZ|Eswatini|Эсватини
+TC|Turks & Caicos Islands|Тёркс и Кайкос
+TD|Chad|Чад
+TG|Togo|Того
+TH|Thailand|Таиланд
+TJ|Tajikistan|Таджикистан
+TK|Tokelau|Токелау
+TL|Timor-Leste|Восточный Тимор
+TM|Turkmenistan|Туркменистан
+TN|Tunisia|Тунис
+TO|Tonga|Тонга
+TR|Türkiye|Турция
+TT|Trinidad & Tobago|Тринидад и Тобаго
+TV|Tuvalu|Тувалу
+TW|Taiwan|Тайвань
+TZ|Tanzania|Танзания
+UA|Ukraine|Украина
+UG|Uganda|Уганда
+US|United States|Соединенные Штаты
+UY|Uruguay|Уругвай
+UZ|Uzbekistan|Узбекистан
+VA|Vatican City|Ватикан
+VC|St. Vincent & Grenadines|Сент-Винсент и Гренадины
+VE|Venezuela|Венесуэла
+VG|British Virgin Islands|Виргинские о-ва (Великобритания)
+VI|U.S. Virgin Islands|Виргинские о-ва (США)
+VN|Vietnam|Вьетнам
+VU|Vanuatu|Вануату
+WF|Wallis & Futuna|Уоллис и Футуна
+WS|Samoa|Самоа
+XK|Kosovo|Косово
+YE|Yemen|Йемен
+YT|Mayotte|Майотта
+ZA|South Africa|Южно-Африканская Республика
+ZM|Zambia|Замбия
+ZW|Zimbabwe|Зимбабве";
+
+fn countries(ru: bool) -> Vec<SharedString> {
+    let mut labels: Vec<_> = COUNTRIES
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('|');
+            let code = fields.next()?;
+            let label = fields.nth(usize::from(ru))?;
+            Some(format!("{label} ({code})"))
+        })
+        .collect();
+    labels.sort_by_cached_key(|s| s.to_lowercase());
+    labels.into_iter().map(Into::into).collect()
+}
+
 pub fn bind(ui: &Dashboard, bridge: &Bridge) {
     let state = ui.global::<ConfigState>();
+    let region = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find_map(|s| {
+            s.split(['_', '-'])
+                .nth(1)?
+                .split(['.', '@'])
+                .next()
+                .map(str::to_ascii_uppercase)
+        });
+    let en = countries(false);
+    let ru = countries(true);
+    let initial = |list: &[SharedString]| {
+        let suffix = format!("({})", region.as_deref().unwrap_or(""));
+        list.iter().position(|v| v.ends_with(&suffix)).unwrap_or(0) as i32
+    };
+    state.set_country(initial(&en));
+    state.set_country_ru(initial(&ru));
+    state.set_countries(model(en));
+    state.set_countries_ru(model(ru));
+    let weak = ui.as_weak();
+    state.on_review_settings(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let state = ui.global::<ConfigState>();
+        let options = state.get_options();
+        state.set_settings_dirty(options.iter().any(|r| r.value != r.original));
+        let problem = edited_settings(
+            state.get_settings_json().as_str(),
+            options.iter(),
+            ui.global::<Shell>().get_ru(),
+        )
+        .err();
+        state.set_problem(problem.unwrap_or_default().into());
+    });
     let weak = ui.as_weak();
     state.on_preset(move |name| {
         let Some(ui) = weak.upgrade() else { return };
@@ -629,7 +1223,11 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
             value: value.into(),
             target,
         };
-        match name.as_str() {
+        let code = name
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once('('))
+            .map_or(name.as_str(), |(_, cc)| cc);
+        match code {
             "reset" => {
                 rows = Targets::new()
                     .rows(&mosaic_core::rules::default_rules(), "proxy")
@@ -684,14 +1282,11 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
         let state = ui.global::<ConfigState>();
         let mut rows: Vec<_> = state.get_rules().iter().collect();
         if i < 0 {
-            rows.insert(
-                0,
-                ConfigRule {
-                    active: true,
-                    kind: 1,
-                    ..Default::default()
-                },
-            );
+            rows.push(ConfigRule {
+                active: true,
+                kind: 1,
+                ..Default::default()
+            });
         } else if (i as usize) < rows.len() {
             if delta == 0 {
                 rows.remove(i as usize);
@@ -713,7 +1308,9 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
             ui.global::<Shell>().get_ru(),
         ) {
             Ok(settings) => {
-                save.send("set_settings", json!({ "settings": settings }));
+                save.request("set_settings", json!({ "settings": settings }), |ui, _| {
+                    ui.global::<ConfigState>().invoke_reset_settings();
+                });
             }
             Err(message) => state.set_problem(message.into()),
         }
@@ -726,13 +1323,30 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
             let state = ui.global::<ConfigState>();
             let ru = ui.global::<Shell>().get_ru();
             state.invoke_clear_result();
-            let (rules, last) = draft(&state);
+            let id = ui.global::<crate::TrafficState>().get_preview_id();
+            let recorded = preview
+                .then(|| recorded_route(&bridge, id.as_str(), ru))
+                .flatten();
+            state.set_recorded(recorded.is_some());
+            if let Some(live) = &recorded {
+                state.set_comparison(live.as_str().into());
+            }
+            let (mut rules, last) = draft(&state);
+            for rule in &mut rules {
+                rule.value = rule.value.trim().into();
+            }
             if let Err(message) = validate_rules(&rules, &last, ru) {
                 state.set_result(message.into());
                 return;
             }
             if !preview {
-                bridge.send("set_rules", json!({ "rules": rules, "finalTarget": last }));
+                bridge.request(
+                    "set_rules",
+                    json!({ "rules": rules, "finalTarget": last }),
+                    |ui, _| {
+                        ui.global::<ConfigState>().invoke_reset_rules();
+                    },
+                );
                 return;
             }
             let Some(port) = state
@@ -753,17 +1367,43 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
                 return;
             };
             let request = json!({
-                "host": state.get_host().as_str(), "port": port,
-                "application": state.get_application().as_str(),
+                "host": state.get_host().trim(), "port": port,
+                "application": state.get_application().trim(),
                 "rules": rules, "final_target": last,
             });
+            let saved = serde_json::from_str::<Value>(state.get_saved().as_str()).ok();
+            let next = bridge.clone();
             bridge.request(
                 "preview_route",
                 json!({ "request": request }),
                 move |ui, value| {
                     let state = ui.global::<ConfigState>();
-                    let (text, matched) = preview_text(value, ui.global::<Shell>().get_ru());
+                    let (text, matched) = preview_text(value, &request["rules"], ru);
                     state.set_matched(matched);
+                    state.set_recorded(recorded.is_some());
+                    if let Some(live) = recorded {
+                        state.set_comparison(live.into());
+                    } else if let Some(saved) = saved {
+                        if !state.get_rules_dirty() {
+                            state.set_comparison(text.as_str().into());
+                        } else {
+                            let mut baseline = request;
+                            baseline["rules"] = saved["rules"].clone();
+                            baseline["final_target"] = saved["final_target"].clone();
+                            next.request(
+                                "preview_route",
+                                json!({"request": baseline}),
+                                move |ui, value| {
+                                    let state = ui.global::<ConfigState>();
+                                    if !state.get_result().is_empty() {
+                                        state.set_comparison(
+                                            preview_text(value, &baseline["rules"], ru).0.into(),
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    }
                     state.set_result(text.into());
                 },
             );
@@ -785,6 +1425,47 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
 mod tests {
     use super::*;
     use mosaic_core::model::Settings;
+
+    #[test]
+    fn warnings_respect_order_enabled_state_and_full_coverage() {
+        let rules: Vec<_> = [
+            (RuleKind::DomainSuffix, ".Example.org", true),
+            (RuleKind::Domain, "a.example.org", true),
+            (RuleKind::DomainSuffix, "example.ORG", true),
+            (RuleKind::Port, "80-90", false),
+            (RuleKind::Port, "81", true),
+            (RuleKind::Port, "81, 443", true),
+            (RuleKind::Port, "443,81", true),
+            (RuleKind::IpCidr, "2001:db8::/32", true),
+            (RuleKind::IpCidr, "2001:db8:1::/48", true),
+        ]
+        .into_iter()
+        .map(|(kind, value, enabled)| Rule {
+            kind,
+            value: value.into(),
+            enabled,
+            target: "direct".into(),
+        })
+        .collect();
+        let notes = rule_notes(&rules, &[false; 9], false);
+        assert_eq!(notes[1].as_str(), "Matched first by rule #1");
+        assert_eq!(notes[2].as_str(), "Duplicates rule #1");
+        assert!(notes[3..6].iter().all(|note| note.is_empty()));
+        assert_eq!(notes[6].as_str(), "Duplicates rule #6");
+        assert_eq!(notes[8].as_str(), "Matched first by rule #8");
+    }
+
+    #[test]
+    fn preview_uses_the_matching_rule_set_and_handles_dns() {
+        let result = json!({"outcome":{"rule_index":0,"outbound":"direct"}});
+        let rules = json!([{"kind":"domain","value":"example.org"}]);
+        let (text, index) = preview_text(result, &rules, false);
+        assert_eq!(index, 0);
+        assert_eq!(text, "#1 · Domain · example.org → Direct");
+        let (text, index) = preview_text(json!({"outcome":null}), &rules, true);
+        assert_eq!(index, -1);
+        assert!(text.contains("DNS"));
+    }
 
     #[test]
     fn startup_edits_preserve_latest_route_platform_and_unknown_settings() {

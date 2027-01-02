@@ -12,6 +12,12 @@ use std::{
 };
 
 mod config;
+mod engines;
+mod preferences;
+thread_local! {
+    // Native menus must be accessed on the event-loop thread.
+    static TRAY: std::cell::OnceCell<tray::Handle> = const { std::cell::OnceCell::new() };
+}
 mod connections;
 mod monitor;
 mod nodes;
@@ -21,7 +27,7 @@ mod tray;
 
 slint::slint! {
     #[edition = "1.19"]
-    export { Dashboard, Shell, RouteRow, TrafficState, TrafficRow, NodesState, MonitorState, ConfigState, ServerRow, SubscriptionRow, MonitorRow, ConfigRule, ConfigOption } from "ui.slint";
+    export { Dashboard, Shell, EngineRow, RouteRow, TrafficState, TrafficRow, NodesState, MonitorState, ConfigState, ServerRow, SubscriptionRow, MonitorRow, ConfigRule, ConfigOption } from "ui.slint";
 }
 
 fn text(ru: bool, r: &'static str, e: &'static str) -> &'static str {
@@ -172,27 +178,12 @@ fn refresh(ui: &Dashboard, s: &Snapshot) {
     sh.set_dns_protected(s.status.dns_protected);
     sh.set_updatable(s.engine_updates);
     sh.set_updated(s.engines_updated);
-    for engine in &s.engines {
-        let state = if engine.running {
-            text(ru, "работает", "running")
-        } else if engine.path.is_some() {
-            text(ru, "установлен", "installed")
-        } else {
-            text(ru, "не найден", "missing")
-        };
-        let line = format!(
-            "{}   ·   {}   ·   {} {}",
-            engine.name,
-            state,
-            engine.nodes,
-            text(ru, "узл.", "nodes")
-        );
-        if engine.kind.slug() == "xray" {
-            sh.set_xray(line.into())
-        } else {
-            sh.set_singbox(line.into())
+    engines::refresh(&sh, s);
+    TRAY.with(|slot| {
+        if let Some(tray) = slot.get() {
+            tray.refresh(s, ru)
         }
-    }
+    });
     if s.status.routes.iter().any(|r| !r.main) {
         let routes = s
             .status
@@ -380,7 +371,7 @@ impl Bridge {
         if sh.get_busy() {
             return;
         }
-        let quiet = cmd == "refresh";
+        let quiet = matches!(cmd, "refresh" | "engine_versions");
         let ru = sh.get_ru();
         sh.set_busy(true);
         sh.set_connecting(matches!(cmd, "connect" | "startup"));
@@ -471,7 +462,7 @@ impl Bridge {
                             _ => mosaic_core::diag::redact(&e, &[]),
                         };
                         sh.set_message(msg.into());
-                        if cmd == "startup" {
+                        if matches!(cmd,"startup"|"connect"|"disconnect"|"select_node") {
                             reveal(&ui);
                         }
                     }
@@ -498,47 +489,13 @@ impl Bridge {
             "connect" => self.send("connect", json!({})),
             "disconnect" => self.send("disconnect", json!({})),
             "release_kill_switch" => self.send("release_kill_switch", json!({})),
-            "system_proxy" | "proxy" | "tun" if !sh.get_connected() => {
+            "system_proxy" | "proxy" | "tun"
+                if !sh.get_connected() || sh.get_pending_mode() == cmd =>
+            {
                 self.send("mode", json!(cmd))
             }
-            "xray" | "singbox" => self.request("update_engine", json!({"kind":cmd}), |ui, _| {
-                ui.global::<Shell>().set_versions("".into())
-            }),
-            "reset_engines" => self.request("reset_engines", json!({}), |ui, _| {
-                ui.global::<Shell>().set_versions("".into())
-            }),
-            "engine_versions" | "check_engine_updates" => {
-                let check = cmd == "check_engine_updates";
-                self.request(
-                    if check {
-                        "check_engine_updates"
-                    } else {
-                        "engine_versions"
-                    },
-                    json!({}),
-                    move |ui, v| {
-                        let lines = v
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|e| {
-                                let name = e["kind"].as_str().unwrap_or("—");
-                                let version = e[if check { "current" } else { "version" }]
-                                    .as_str()
-                                    .unwrap_or("—");
-                                if check {
-                                    format!(
-                                        "{name}    {version}   →   {}",
-                                        e["latest"].as_str().unwrap_or("—")
-                                    )
-                                } else {
-                                    format!("{name}    {version}")
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        ui.global::<Shell>().set_versions(lines.join("\n").into());
-                    },
-                );
+            "xray" | "singbox" | "reset_engines" | "check_engine_updates" => {
+                engines::command(self, cmd)
             }
             _ => {}
         }
@@ -567,10 +524,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let tray = tray::Handle::new(&rt, tx.clone(), russian(&initial.settings.ui_language));
     single::listen(instance, move || {
-        let _ = tx.send("show");
+        let _ = tx.send("show".into());
     });
     let sh = ui.global::<Shell>();
     sh.set_tray(tray.is_some());
+    if let Some(handle) = tray {
+        TRAY.with(|slot| {
+            let _ = slot.set(handle);
+        });
+    }
+    let prefs = std::path::Path::new(&initial.data_dir).join("slint-ui.json");
+    preferences::restore(&ui, &prefs);
     nodes::bind(&ui, &bridge);
     config::bind(&ui, &bridge);
     monitor::bind(&ui, &bridge);
@@ -597,11 +561,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         slint::CloseRequestResponse::KeepWindowShown
     });
-    if tray.is_none() || !std::env::args_os().any(|a| a == "--minimized") {
+    if !sh.get_tray() || !std::env::args_os().any(|a| a == "--minimized") {
         ui.show()?;
     }
     let timer = Timer::default();
     let worker = bridge.clone();
+    let mut versions_loaded = false;
     let mut icon = false;
     let mut slow = false;
     let mut route_refresh = std::time::Instant::now();
@@ -615,8 +580,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let sh = ui.global::<Shell>();
         for cmd in rx.try_iter() {
-            reveal(&ui);
-            sh.set_confirm_quit(cmd == "confirm");
+            match cmd.as_str() {
+                "show" | "confirm" => {
+                    reveal(&ui);
+                    sh.set_confirm_quit(cmd == "confirm");
+                }
+                _ if sh.get_busy() || sh.get_confirm_quit() => reveal(&ui),
+                "connect" if !sh.get_connected() => worker.command("connect"),
+                "disconnect" if sh.get_connected() => worker.command("disconnect"),
+                _ => {
+                    if let Some(id) = cmd.strip_prefix("node:") {
+                        worker.send("select_node", json!({"id":id}));
+                    }
+                }
+            }
         }
         let shown = ui.window().is_visible() && !ui.window().is_minimized();
         sh.set_shown(shown);
@@ -632,13 +609,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(status) = state {
             let on = status.since.is_some() && !status.degraded && !status.partial;
             if on != icon {
-                if let Some(handle) = &tray {
-                    handle.update(on);
-                }
+                TRAY.with(|slot| {
+                    if let Some(handle) = slot.get() {
+                        handle.update(on)
+                    }
+                });
                 icon = on;
             }
         }
-        if shown {
+        if shown && sh.get_page() == "engines" {
+            if !versions_loaded && !sh.get_busy() {
+                versions_loaded = true;
+                engines::versions(&worker);
+            }
+        } else {
+            versions_loaded = false;
+            sh.set_engine_action(Default::default());
+        }
+        if shown || sh.get_tray() {
             let routes_due = sh.get_page() == "home"
                 && sh.get_connected()
                 && slint::Model::row_count(&sh.get_routes()) > 0
@@ -647,7 +635,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 route_refresh = std::time::Instant::now();
                 worker.send("refresh", json!({}));
             }
-            if matches!(sh.get_page().as_str(), "conns" | "logs") {
+            if shown && matches!(sh.get_page().as_str(), "conns" | "logs") {
                 monitor::tick(&ui, &worker.ctl);
             }
         }
@@ -686,6 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let result = slint::run_event_loop_until_quit();
     timer.stop();
+    preferences::save(&ui, &prefs);
     let _ = stop.send(());
     let _ = end_watch.send(());
     rt.block_on(async {

@@ -187,8 +187,13 @@ component Mode inherits Clickable {
     in property <string> caption;
     private property <bool> active: Shell.mode == mode;
     accessible-label: caption;
-    enabled: !Shell.busy && !Shell.connected;
-    activated => { if !self.active { Shell.command(self.mode); } }
+    enabled: !Shell.busy;
+    activated => {
+        if !self.active {
+            if Shell.connected { Shell.pending-mode = self.mode; }
+            else { Shell.command(self.mode); }
+        }
+    }
     width: label.preferred-width + 28px; height: label.preferred-height + 16px;
     border-radius: 9px;
     background: active ? #1c2130 : transparent;

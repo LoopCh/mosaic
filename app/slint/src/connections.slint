@@ -3,11 +3,14 @@ import { Shell, Label, Action, Panel } from "common.slint";
 import { ConfigState } from "config.slint";
 
 export struct TrafficRow {
+    partial: bool,
     key: string, header: bool, selected: bool, active: bool, error: string,
     title: string, network: string, app: string, rule: string, outbound: string,
     engine: string, up: string, down: string, elapsed: string,
 }
 export global TrafficState {
+    in-out property <bool> expanded;
+    in-out property <string> preview-id;
     in-out property <[TrafficRow]> rows;
     in-out property <string> query;
     in-out property <bool> active-only;
@@ -35,8 +38,10 @@ component Column inherits Cell {
     text: title + (TrafficState.sort == index ? (TrafficState.reverse ? " ▴" : " ▾") : "");
     color: touch.has-hover ? #e8eaf4 : #969db7;
     touch := TouchArea { mouse-cursor: pointer; clicked => {
-        TrafficState.reverse = TrafficState.sort == root.index && !TrafficState.reverse;
-        TrafficState.sort = root.index; TrafficState.refresh();
+        if TrafficState.sort != root.index { TrafficState.sort = root.index; TrafficState.reverse = false; }
+        else if !TrafficState.reverse { TrafficState.reverse = true; }
+        else { TrafficState.sort = 0; TrafficState.reverse = false; }
+        TrafficState.refresh();
     } }
 }
 component SelectRow inherits Action {
@@ -58,7 +63,9 @@ export component Connections inherits Rectangle {
             LineEdit { min-width: 70px; horizontal-stretch: 1; text <=> TrafficState.query; placeholder-text: Shell.ru ? "Фильтр" : "Filter"; edited => { TrafficState.refresh(); } }
             ComboBox { width: 140px; model: Shell.ru ? ["Адрес и порт", "Только хост", "Домен"] : ["Host and port", "Host only", "Domain"]; current-index <=> TrafficState.view; selected => { TrafficState.refresh(); } }
             ComboBox { width: 164px; model: Shell.ru ? ["Без группировки", "По приложению", "По домену", "По правилу", "По выходу"] : ["No grouping", "By application", "By domain", "By rule", "By outbound"]; current-index <=> TrafficState.group; selected => { TrafficState.refresh(); } }
-            Action { width: 36px; caption: "⇕"; enabled: TrafficState.group != 0; activated => { TrafficState.action("fold-all", ""); } }
+            if TrafficState.group != 0: Action { width: 36px; caption: TrafficState.expanded ? "▴" : "▾";
+                accessible-label: TrafficState.expanded ? (Shell.ru ? "Свернуть все" : "Collapse all") : (Shell.ru ? "Развернуть все" : "Expand all");
+                activated => { TrafficState.action("fold-all", ""); } }
             CheckBox { text: Shell.ru ? "Только активные" : "Active only"; checked <=> TrafficState.active-only; toggled => { TrafficState.refresh(); } }
         }
         Label { height: 21px; font-size: 13px; color: #969db7; text: Shell.ru ? "Нажмите на адрес для проверки маршрута или + для добавления правила." : "Click a destination to preview its route or + to create a rule."; }
@@ -76,23 +83,25 @@ export component Connections inherits Rectangle {
                     Column { width: root.bytes-width; index: 2; title: "↑"; }
                     Column { width: root.bytes-width; index: 1; title: "↓"; }
                     Column { width: 51px; index: 7; title: Shell.ru ? "Время" : "Time"; }
+                    Rectangle { width: 32px; }
                     Action { width: 32px; caption: "↺"; activated => { TrafficState.sort = 0; TrafficState.reverse = false; TrafficState.refresh(); } }
                 }
                 if TrafficState.rows.length == 0: Label { vertical-stretch: 1; horizontal-alignment: center; color: #969db7; text: Shell.ru ? "Нет соединений" : "No connections"; }
                 ListView {
                     for row in TrafficState.rows: Rectangle {
                         height: row.error == "" ? 53px : 72px;
-                        background: row.selected ? #24203e : row.header ? #1c2130 : transparent;
+                        background: row.selected || row.partial ? #24203e : row.header ? #1c2130 : transparent;
                         Rectangle { y: 0px; height: 1px; background: #ffffff12; }
                         HorizontalLayout {
                             y: 0px; height: 52px; width: parent.width - 10px; spacing: 5px;
-                            SelectRow { selected: row.selected; activated => { TrafficState.action("toggle", row.key); } }
+                            SelectRow { selected: row.selected; caption: row.partial ? "⊟" : row.selected ? "☑" : "☐"; activated => { TrafficState.action("toggle", row.key); } }
                             if !row.header: Cell { width: root.app-width; text: row.app; }
                             Rectangle {
                                 horizontal-stretch: 1;
                                 VerticalLayout {
                                     alignment: center;
                                     Cell { text: row.title; color: hit.has-hover ? #38bdf8 : #e8eaf4; font-weight: 600; }
+                                    if row.header && row.app != "": Cell { text: row.app; color: #8a90a8; }
                                     if !row.header: Cell { text: row.network + "  ·  " + (row.error != "" ? (Shell.ru ? "Ошибка" : "Error") : row.active ? (Shell.ru ? "Активно" : "Active") : (Shell.ru ? "Закрыто" : "Closed")); color: row.error != "" ? #f87171 : row.active ? #34d399 : #8a90a8; }
                                 }
                                 hit := TouchArea { enabled: !Shell.busy; mouse-cursor: pointer; clicked => { TrafficState.action(row.header ? "fold" : "preview", row.key); } }
@@ -105,6 +114,9 @@ export component Connections inherits Rectangle {
                             Cell { width: root.bytes-width; text: row.up; }
                             Cell { width: root.bytes-width; text: row.down; }
                             Cell { width: 51px; text: row.elapsed; }
+                            if !row.header: Action { width: 32px; compact: true; glyph: @image-url("icons/check.svg"); enabled: !Shell.busy;
+                                accessible-label: (Shell.ru ? "Проверить маршрут: " : "Inspect route: ") + row.title;
+                                activated => { TrafficState.action("preview",row.key); } }
                             Rectangle { width: 32px;
                                 Action { y: 10px; width: 32px; height: 32px; caption: "+"; enabled: !Shell.busy;
                                     accessible-label: Shell.ru ? "Добавить в правила" : "Add to rules";

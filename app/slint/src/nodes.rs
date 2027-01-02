@@ -13,103 +13,20 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "editor.rs"]
+mod editor;
+
 pub fn bind(ui: &Dashboard, bridge: &Bridge) {
     let state = ui.global::<NodesState>();
-    let editor = bridge.clone();
-    state.on_open_editor(move |id| {
-        load_profile(&editor, id.to_string(), |ui, commands, node, revision| {
-            let state = ui.global::<NodesState>();
-            let Some(node) = node else {
-                state.set_edit_error("stale".into());
-                return;
-            };
-            state.set_edit_name(display_name(&node.name, "").into());
-            state.set_edit_host(host(&node.server).unwrap_or_default().into());
-            state.set_edit_port(node.port.to_string().into());
-            state.set_has_sni(sni(&node.security).is_some());
-            state.set_edit_sni(
-                sni(&node.security)
-                    .and_then(host)
-                    .unwrap_or_default()
-                    .into(),
-            );
-            state.set_has_link(shareable(&node));
-            let ctl = commands.ctl.clone();
-            let weak = ui.as_weak();
-            let link = shareable(&node).then(|| node.link.clone());
-            state.on_original_link(move || {
-                if let Some(value) = &link {
-                    if ctl.desktop_status().is_some_and(|s| s.revision == revision) {
-                        return value.as_str().into();
-                    }
-                }
-                if let Some(ui) = weak.upgrade() {
-                    ui.global::<NodesState>().set_edit_error("stale".into());
-                }
-                Default::default()
-            });
-            state.on_save_editor(move || {
-                let baseline = node.clone();
-                load_profile(
-                    &commands,
-                    node.id.clone(),
-                    move |ui, commands, current, revision| {
-                        let state = ui.global::<NodesState>();
-                        let result = edit_profile(
-                            &baseline,
-                            current.as_ref(),
-                            &state.get_edit_name(),
-                            &state.get_edit_host(),
-                            &state.get_edit_port(),
-                            &state.get_edit_sni(),
-                        );
-                        match result {
-                            Err(field) => state.set_edit_error(field.into()),
-                            Ok(updated) if updated == baseline => state.invoke_close_editor(),
-                            Ok(updated) => {
-                                // Catch a change between the worker snapshot and this UI event.
-                                if !commands
-                                    .ctl
-                                    .desktop_status()
-                                    .is_some_and(|s| s.revision == revision)
-                                {
-                                    state.set_edit_error("stale".into());
-                                    return;
-                                }
-                                commands.request(
-                                    "update_node",
-                                    json!({"node": updated, "revision": revision}),
-                                    |ui, _| {
-                                        ui.global::<NodesState>().invoke_close_editor();
-                                    },
-                                );
-                            }
-                        }
-                    },
-                );
-            });
-        });
-    });
-    let weak = ui.as_weak();
-    state.on_close_editor(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let state = ui.global::<NodesState>();
-        state.set_edit_id(Default::default());
-        state.set_edit_error(Default::default());
-        state.set_edit_name(Default::default());
-        state.set_edit_host(Default::default());
-        state.set_edit_port(Default::default());
-        state.set_edit_sni(Default::default());
-        state.set_has_link(false);
-        state.set_has_sni(false);
-        state.on_original_link(Default::default);
-        state.on_save_editor(|| {});
-    });
+    editor::bind(ui, bridge);
     let commands = bridge.clone();
     let weak = ui.as_weak();
     state.on_server_action(move |action, id| {
         let Some(ui) = weak.upgrade() else { return };
         let state = ui.global::<NodesState>();
+        if !state.get_edit_id().is_empty() {
+            return;
+        }
         if action == "test-all" {
             if state.get_total() > 0 {
                 commands.send("test_latency", json!({}));
@@ -238,7 +155,7 @@ fn is_subscription(text: &str) -> bool {
             .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// Keep credentials in the Rust callback, never in the form or list model.
+// Load credentials only on demand. The server list never holds a full profile.
 fn load_profile(
     bridge: &Bridge,
     id: String,
@@ -345,7 +262,9 @@ fn edit_profile(
         }
         node.name = name.to_owned();
     }
-    node.server = host(server).ok_or("host")?.to_owned();
+    if server != host(&original.server).unwrap_or_default() || server.is_empty() {
+        node.server = host(server).ok_or("host")?.to_owned();
+    }
     let port = port.trim();
     if !port.bytes().all(|c| c.is_ascii_digit()) {
         return Err("port");
@@ -680,6 +599,9 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     state.on_subscription_action(move |action, token| {
         let Some(ui) = weak.upgrade() else { return };
         let state = ui.global::<NodesState>();
+        if !state.get_edit_id().is_empty() {
+            return;
+        }
         if action == "toggle" {
             let mut keys: Vec<_> = state.get_collapsed().iter().collect();
             if let Some(i) = keys.iter().position(|key| *key == token) {
@@ -735,7 +657,7 @@ mod tests {
         }
     }
 
-    fn profile() -> Node {
+    pub(super) fn profile() -> Node {
         Node {
             id: "profile-1".into(),
             name: "Primary".into(),

@@ -2,7 +2,7 @@ name: Slint desktop beta
 
 on:
   push:
-    tags: ["slint-beta-0.15.3", "slint-beta-0.15.3-r[0-9]+"]
+    tags: ["slint-beta-0.15.4", "slint-beta-0.15.4-r[0-9]+"]
 
 permissions:
   contents: read

@@ -1,5 +1,5 @@
 import { Shell, Action, Label, Panel, Toggle } from "common.slint";
-import { LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { LineEdit, ComboBox, ListView, ScrollView } from "std-widgets.slint";
 
 export struct MonitorRow {
     title: string,
@@ -51,7 +51,7 @@ export global MonitorState {
     in-out property <[MonitorRow]> entries;
     callback filter();
     callback log-text() -> string;
-    callback export-report();
+    callback export-report(bool);
     callback toggle-verbose();
 
 }
@@ -64,28 +64,6 @@ component Hint inherits Label {
 component Heading inherits Label {
     font-weight: 600;
     min-width: 0px;
-}
-
-component Badge inherits Rectangle {
-    in property <string> caption;
-    in property <int> tone;
-    in property <bool> info;
-    private property <color> ink: tone == 3 ? #ff899e : tone == 2 ? #f5c074
-        : tone == 1 ? #44d9ad : info ? #b7a7ff : #b2bbd2;
-    background: ink.with-alpha(0.11);
-    height: 24px;
-    width: max(inside.preferred-width, root.baseline-width);
-    in property <length> baseline-width;
-    border-radius: 8px;
-    horizontal-stretch: 0;
-    inside := HorizontalLayout {
-        padding-left: 9px; padding-right: 9px; spacing: 6px;
-        Rectangle {
-            width: 6px; height: 6px; border-radius: 3px;
-            background: root.ink; cross-axis-self-alignment: center;
-        }
-        Label { text: root.caption; color: root.ink; font-size: 12px; font-weight: 600; }
-    }
 }
 
 component Search inherits Rectangle {
@@ -127,91 +105,6 @@ component Clipboard inherits TextInput {
     }
 }
 
-component Journal inherits Panel {
-    in property <[MonitorRow]> rows;
-    in property <string> empty;
-    in property <string> hint;
-    in property <bool> logs;
-    in property <bool> traffic;
-    vertical-stretch: 1;
-    min-width: 0px;
-    Rectangle {
-        x: 16px; width: parent.width - 32px; y: 10px; height: 34px;
-        @children
-    }
-    Rectangle {
-        x: 1px; width: parent.width - 2px; y: 53px; height: 1px; background: #292e42;
-    }
-    if root.rows.length == 0: VerticalLayout {
-        x: 20px; y: 54px; width: parent.width - 40px; height: parent.height - 54px;
-        alignment: center; spacing: 6px;
-        Rectangle {
-            width: 42px; height: 42px; border-radius: 14px; background: #272342;
-            cross-axis-self-alignment: center;
-            Image {
-                x: 10px; y: 10px; width: 22px; height: 22px; colorize: #b7a7ff;
-                source: root.logs ? @image-url("icons/logs.svg")
-                    : root.traffic ? @image-url("icons/conns.svg") : @image-url("icons/check.svg");
-            }
-        }
-        Heading { text: root.empty; horizontal-alignment: center; }
-        Text {
-            text: root.hint; color: #9ea7bf; font-size: 13px;
-            horizontal-alignment: center; wrap: word-wrap; min-width: 0px;
-        }
-    }
-    ListView {
-        x: 6px; y: 54px; width: parent.width - 12px; height: parent.height - 62px;
-        for item in root.rows: Rectangle {
-            height: content.preferred-height + (root.logs ? 16px : 24px);
-            Rectangle {
-                x: 10px; width: parent.width - 20px;
-                y: parent.height - 1px; height: 1px; background: #292e42;
-            }
-            content := VerticalLayout {
-                x: 10px; y: root.logs ? 8px : 12px; width: parent.width - 20px;
-                height: self.preferred-height; spacing: 5px;
-                HorizontalLayout {
-                    spacing: 10px; height: 24px;
-                    if !root.logs: Heading {
-                        horizontal-stretch: 1; text: item.title;
-                    }
-                    if item.node != "": Hint {
-                        min-width: 0px; max-width: 210px; text: item.node;
-                    }
-                    if root.traffic: Hint {
-                        width: 105px; horizontal-alignment: right;
-                        color: #44d9ad; text: "↓ " + item.down;
-                    }
-                    if root.traffic: Hint {
-                        width: 105px; horizontal-alignment: right;
-                        color: #b7a7ff; text: "↑ " + item.up;
-                    }
-                    if root.traffic: Hint {
-                        width: 68px; horizontal-alignment: center; text: item.elapsed;
-                    }
-                    Badge {
-                        caption: item.status; tone: item.tone; info: root.logs;
-                        baseline-width: root.traffic ? 90px : root.logs ? 78px : 0px;
-                    }
-                    if root.logs: Heading {
-                        horizontal-stretch: 1; font-size: 13px; text: item.extra;
-                    }
-                    if root.logs: Hint { text: item.title; }
-                }
-                Text {
-                    text: item.detail; font-size: 13px; color: root.logs ? #dce1f2 : #bfc6dc;
-                    wrap: word-wrap; min-width: 0px;
-                }
-                if !root.logs && item.extra != "": Text {
-                    text: item.extra; font-size: 13px; color: root.traffic ? #ff899e : #9ea7bf;
-                    wrap: word-wrap; min-width: 0px;
-                }
-            }
-        }
-    }
-}
-
 component NodePicker inherits VerticalLayout {
     in property <string> caption;
     in property <bool> enabled;
@@ -231,185 +124,361 @@ component NodePicker inherits VerticalLayout {
     }
 }
 
+component Note inherits Text {
+    min-width: 0px;
+    wrap: word-wrap;
+    font-size: 13px;
+    color: #8a90a8;
+}
+
+component Metric inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <bool> warning;
+    height: 28px;
+    Rectangle { height: 1px; background: #ffffff12; }
+    HorizontalLayout {
+        spacing: 6px;
+        Hint { min-width: 0px; horizontal-stretch: 1; text: root.caption; }
+        Label { font-size: 13px; text: root.value; color: root.warning ? #fbbf24 : #e8eaf4; }
+    }
+}
+
+component Result inherits Rectangle {
+    in property <MonitorRow> entry;
+    private property <bool> bad-dns: entry.detail != "" && !entry.detail.ends-with("IPv4")
+        && !entry.detail.ends-with("IPv6") && !entry.detail.starts-with("IPv4") && !entry.detail.starts-with("IPv6");
+    min-width: 0px; horizontal-stretch: 1;
+    background: #161a26; border-radius: 12px;
+    VerticalLayout {
+        padding: 14px; alignment: start;
+        Heading { text: root.entry.node; }
+        Note {
+            text: root.entry.status; font-size: 16px; font-weight: 650;
+            color: root.entry.tone == 1 ? #34d399 : root.entry.tone == 2 ? #fbbf24 : #f87171;
+        }
+        Rectangle { height: 12px; }
+        if root.entry.detail != "": Metric {
+            caption: Shell.ru ? "Удалённый DNS" : "Remote DNS";
+            value: root.entry.detail; warning: root.bad-dns;
+        }
+        Metric { caption: Shell.ru ? "Подключение SOCKS" : "SOCKS handshake"; value: root.entry.down; }
+        Metric { caption: Shell.ru ? "Сертификат проверен" : "Certificate verified"; value: root.entry.up; }
+        Metric { caption: Shell.ru ? "Всего на HTTPS" : "HTTPS total"; value: root.entry.elapsed; }
+        if root.bad-dns && root.entry.tone != 3: Note {
+            color: #fbbf24;
+            text: Shell.ru ? "Сайт ответил. Узел может использовать другой DNS."
+                : "The site responded. The node may use a different DNS resolver.";
+        }
+    }
+}
+
+component Report inherits Panel {
+    in property <int> offset;
+    in property <bool> compare;
+    private property <MonitorRow> first: MonitorState.results[offset];
+    private property <MonitorRow> second: MonitorState.results[offset + (compare ? 1 : 0)];
+    private property <bool> partial: compare && (first.tone == 1) != (second.tone == 1);
+    private property <string> working: first.tone == 1 ? first.node : second.node;
+    min-width: 0px;
+    VerticalLayout {
+        padding: 16px; spacing: 8px;
+        Note { text: root.first.title; font-size: 17px; color: #e8eaf4; font-weight: 650; wrap: char-wrap; }
+        Note { text: root.first.extra; }
+        HorizontalLayout {
+            spacing: 12px;
+            Result { entry: root.first; }
+            if root.compare: Result { entry: root.second; }
+        }
+        if root.partial || root.first.tone == 3 || root.second.tone == 3: Note {
+            color: #e8eaf4; font-size: 14px;
+            text: root.partial ? (Shell.ru
+                ? "Через «\{root.working}» сайт доступен. Сравните маршруты и фильтры на выходе другого узла."
+                : "Works via \{root.working}. Compare exit routing and filters on the other node.")
+                : root.compare ? (Shell.ru ? "Проверьте другой сайт через оба узла, чтобы сузить круг причин."
+                    : "Try another website on both nodes to narrow down the cause.")
+                : (Shell.ru ? "Сравните с другим узлом и проверьте ещё один сайт."
+                    : "Compare with another node and a second website.");
+        }
+    }
+}
+
 export component SiteCheck inherits Rectangle {
     private property <bool> ready: !Shell.busy && !MonitorState.checking;
     private property <bool> can-start: ready && MonitorState.session != "" && MonitorState.ids.length > 0;
+    private property <int> stride: MonitorState.second > 0 ? 2 : 1;
+    private property <string> progress: MonitorState.progress;
+    changed progress => {
+        if !MonitorState.checking && MonitorState.results.length == 0 && root.progress != "" && root.ready {
+            field.focus();
+        }
+    }
     clipper := Clipboard {}
-    VerticalLayout {
-        spacing: 14px;
-        Panel {
-            vertical-stretch: 0;
-            VerticalLayout {
-                padding: 16px; spacing: root.height < 550px ? 8px : 12px;
-                HorizontalLayout {
-                    height: 20px; spacing: 10px;
-                    Heading { text: Shell.ru ? "Домены или HTTPS-ссылки" : "Domains or HTTPS links"; }
-                    Hint {
-                        horizontal-alignment: right;
-                        text: Shell.ru ? "До 5 адресов через пробел" : "Up to 5 addresses, separated by spaces";
-                    }
+    scroll := ScrollView {
+        content-width: self.visible-width; content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: scroll.visible-width - 8px; height: self.preferred-height; spacing: 14px;
+            HorizontalLayout {
+                spacing: 14px;
+                Note {
+                    horizontal-stretch: 1; vertical-alignment: center;
+                    text: Shell.ru ? "Проверьте HTTPS через один или два узла без переключения VPN. Проверка идёт в обход правил Mosaic, включая блокировки. Обычный маршрут показан для справки."
+                        : "Check HTTPS through one or two nodes without switching connections. Tests bypass Mosaic routing rules, including blocks. The normal route is shown for reference.";
                 }
-                HorizontalLayout {
-                    spacing: 10px; height: 40px;
-                    LineEdit {
-                        accessible-label: Shell.ru ? "Домены или HTTPS-ссылки" : "Domains or HTTPS links";
-                        horizontal-stretch: 1; min-width: 0px;
-                        placeholder-text: "example.com  https://example.org";
-                        enabled: root.ready; text <=> MonitorState.hosts;
-                        edited => { MonitorState.reset-check(); }
-                        accepted => { if root.can-start { MonitorState.start(); } }
-                    }
-                    Action {
-                        width: 112px; enabled: root.ready && MonitorState.hosts != "";
-                        caption: Shell.ru ? "Очистить" : "Clear";
-                        glyph: @image-url("icons/close.svg");
-                        activated => { MonitorState.hosts = ""; MonitorState.reset-check(); }
-                    }
+                Action {
+                    width: 110px; height: 36px; enabled: root.ready; cross-axis-self-alignment: center;
+                    caption: Shell.ru ? "Очистить" : "Clear";
+                    activated => { MonitorState.hosts = ""; MonitorState.reset-check(); field.focus(); }
                 }
-                Text {
-                    text: Shell.ru
-                        ? "HTTPS GET / без cookies и переходов. Проверка обходит правила, включая блокировки."
-                        : "HTTPS GET / without cookies or redirects. Checks bypass routing rules, including blocks.";
-                    color: #f5c074; font-size: 13px; wrap: word-wrap; min-width: 0px;
-                }
-                HorizontalLayout {
-                    spacing: 14px; height: 60px;
-                    NodePicker {
-                        caption: Shell.ru ? "Проверить через" : "Test via";
-                        enabled: root.ready && MonitorState.nodes.length > 0;
-                        choices: MonitorState.nodes; index <=> MonitorState.first;
+            }
+            Panel {
+                VerticalLayout {
+                    padding: 16px; spacing: 12px;
+                    VerticalLayout {
+                        spacing: 6px;
+                        Heading { text: Shell.ru ? "Сайт" : "Website"; }
+                        field := LineEdit {
+                            height: 42px; min-width: 0px; enabled: root.ready;
+                            accessible-label: Shell.ru ? "Сайт" : "Website";
+                            placeholder-text: "2ip.io, example.com"; text <=> MonitorState.hosts;
+                            edited => { MonitorState.reset-check(); }
+                            accepted => { if root.can-start { MonitorState.start(); } }
+                        }
                     }
-                    NodePicker {
-                        caption: Shell.ru ? "Сравнить с" : "Compare with";
-                        enabled: root.ready && MonitorState.nodes.length > 1;
-                        choices: MonitorState.comparisons; index <=> MonitorState.second;
+                    Note {
+                        text: Shell.ru ? "До пяти доменов через пробел. Из HTTPS-ссылки берём только домен. Запрашиваем / на порту 443 без cookies и переходов по ссылкам."
+                            : "Enter up to five domains separated by spaces. For HTTPS links only the domain is used. Checks request / on port 443 without cookies or redirects.";
                     }
-                }
-                HorizontalLayout {
-                    height: 38px; spacing: 10px;
-                    Toggle {
-                        cross-axis-self-alignment: center;
-                        accessible-label: dns-title.text;
-                        enabled: root.ready; checked: MonitorState.dns;
-                        toggled => { MonitorState.dns = !MonitorState.dns; MonitorState.reset-check(); }
+                    HorizontalLayout {
+                        spacing: 12px; height: 62px;
+                        NodePicker {
+                            caption: Shell.ru ? "Проверить через" : "Test via";
+                            enabled: root.ready && MonitorState.nodes.length > 0;
+                            choices: MonitorState.nodes; index <=> MonitorState.first;
+                        }
+                        NodePicker {
+                            caption: Shell.ru ? "Сравнить с" : "Compare with";
+                            enabled: root.ready && MonitorState.nodes.length > 1;
+                            choices: MonitorState.comparisons; index <=> MonitorState.second;
+                        }
                     }
-                    dns-title := Label {
-                        font-size: 14px; horizontal-stretch: 1;
-                        text: Shell.ru ? "Удалённый DNS через каждый узел" : "Remote DNS through each node";
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Toggle {
+                            cross-axis-self-alignment: center; accessible-label: dns-title.text;
+                            enabled: root.ready; checked: MonitorState.dns;
+                            toggled => { MonitorState.dns = !MonitorState.dns; MonitorState.reset-check(); }
+                        }
+                        dns-title := Note {
+                            vertical-alignment: center; color: #e8eaf4; font-size: 14px;
+                            text: Shell.ru ? "Дополнительно опросить настроенный удалённый DNS через каждый узел"
+                                : "Also query the configured remote DNS service via each node";
+                        }
                     }
-                    Action {
-                        width: 148px; primary: !MonitorState.checking; danger: MonitorState.checking;
-                        enabled: root.can-start || MonitorState.checking;
-                        glyph: MonitorState.checking ? @image-url("icons/close.svg") : @image-url("icons/check.svg");
-                        caption: MonitorState.checking ? (Shell.ru ? "Стоп" : "Stop") : (Shell.ru ? "Проверить" : "Check");
-                        activated => { if MonitorState.checking { MonitorState.cancel(); } else { MonitorState.start(); } }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Action {
+                            width: 130px; height: 38px; primary: true; enabled: root.can-start;
+                            caption: Shell.ru ? "Проверить" : "Check";
+                            activated => { MonitorState.start(); }
+                        }
+                        if MonitorState.checking: Action {
+                            width: 104px; height: 38px; caption: Shell.ru ? "Отмена" : "Cancel";
+                            activated => { MonitorState.cancel(); }
+                        }
+                        Note {
+                            horizontal-stretch: 1; vertical-alignment: center;
+                            color: !MonitorState.checking && MonitorState.results.length == 0 && root.progress != "" ? #fca5a5 : #9ea7bf;
+                            text: MonitorState.session == "" ? (Shell.ru ? "Сначала подключитесь к узлу." : "Connect to a node first.") : root.progress;
+                        }
                     }
                 }
             }
-        }
-        Journal {
-            rows: MonitorState.results;
-            empty: MonitorState.checking ? (Shell.ru ? "Проверяем доступность…" : "Checking availability…")
-                : MonitorState.session == "" ? (Shell.ru ? "Нет подключения" : "Disconnected")
-                : (Shell.ru ? "Нет результатов" : "No results yet");
-            hint: MonitorState.session == "" ? (Shell.ru ? "Сначала подключитесь к серверу." : "Connect to a server first.")
-                : MonitorState.progress != "" ? MonitorState.progress
-                : (Shell.ru ? "Введите адрес и запустите проверку." : "Enter an address and start a check.");
-            HorizontalLayout {
-                spacing: 14px;
-                Heading { text: Shell.ru ? "Результаты HTTPS" : "HTTPS results"; }
-                Hint {
-                    horizontal-stretch: 1; min-width: 0px; color: #b7a7ff;
-                    text: MonitorState.results.length > 0 ? MonitorState.progress : "";
-                }
-                if MonitorState.redacted != "": Action {
-                    compact: true; width: 196px;
-                    caption: Shell.ru ? "Копировать без имён" : "Copy without names";
-                    activated => { clipper.put(MonitorState.redacted); }
-                }
+            for i in floor(MonitorState.results.length / root.stride): Report {
+                offset: i * root.stride; compare: root.stride == 2;
+            }
+            if MonitorState.redacted != "": Action {
+                width: 326px; height: 36px; compact: true;
+                caption: Shell.ru ? "Копировать всё без доменов и имён узлов" : "Copy all without domains or node names";
+                activated => { clipper.put(MonitorState.redacted); }
             }
         }
     }
 }
 
-export component Logs inherits Rectangle {
+component LogLine inherits Rectangle {
+    in property <MonitorRow> entry;
+    callback pick-source(int);
+    private property <color> ink: entry.tone == 3 ? #fca5a5 : entry.tone == 2 ? #fcd34d
+        : entry.status == "DEBUG" ? #8a90a8 : #c9cee0;
+    height: max(20px, message.preferred-height + 4px);
+    background: entry.tone == 3 ? #f8717112 : entry.tone == 2 ? #fbbf240c : hover.has-hover ? #ffffff08 : transparent;
+    hover := TouchArea {}
+    Label {
+        x: 14px; y: 1px; width: 92px; height: 18px;
+        font-family: "monospace"; font-size: 12px; color: #777f98; text: root.entry.elapsed;
+    }
+    Label {
+        x: 116px; y: 1px; width: 44px; height: 18px;
+        font-family: "monospace"; font-size: 11px; font-weight: 700;
+        color: root.entry.tone >= 2 ? root.ink : #8189a2;
+        text: root.entry.status == "ERROR" ? "ERR" : root.entry.status == "DEBUG" ? "DBG" : root.entry.status;
+    }
+    source := Rectangle {
+        x: 170px; y: 1px; height: 18px; width: clamp(tag.preferred-width + 12px, 60px, 140px);
+        border-radius: 5px; background: tap.has-hover || keys.has-focus ? #7c5cff33 : #ffffff0d;
+        accessible-role: button; accessible-label: root.entry.extra;
+        accessible-action-default => { root.pick-source(round(root.entry.node.to-float())); }
+        forward-focus: keys;
+        tag := Label {
+            x: 6px; width: parent.width - 12px; font-family: "monospace"; font-size: 12px;
+            text: root.entry.extra; color: tap.has-hover ? #e8eaf4 : #a5abc2;
+        }
+        keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " {
+                    root.pick-source(round(root.entry.node.to-float())); return accept;
+                }
+                return reject;
+            }
+        }
+        tap := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.pick-source(round(root.entry.node.to-float())); }
+        }
+    }
+    message := Text {
+        x: source.x + source.width + 10px; y: 2px; width: max(1px, root.width - self.x - 14px);
+        height: self.preferred-height; font-family: "monospace"; font-size: 12px;
+        color: root.ink; text: root.entry.detail; wrap: word-wrap;
+    }
+}
+
+export component LogActions inherits HorizontalLayout {
     clipper := Clipboard {}
+    height: 36px; spacing: 10px;
+    Action {
+        width: 202px; compact: true; primary: true; enabled: !Shell.busy && !MonitorState.saving;
+        caption: MonitorState.saving ? (Shell.ru ? "Сохранение…" : "Saving…")
+            : (Shell.ru ? "Отчёт для диагностики" : "Diagnostic report");
+        activated => { MonitorState.export-report(false); }
+    }
+    Action {
+        width: 134px; compact: true; enabled: !Shell.busy && !MonitorState.saving;
+        caption: Shell.ru ? "Папка логов" : "Logs folder";
+        activated => { MonitorState.export-report(true); }
+    }
+    Action {
+        width: 170px; compact: true; enabled: MonitorState.entries.length > 0;
+        caption: Shell.ru ? "Копировать сводку" : "Copy summary";
+        activated => { clipper.put(MonitorState.log-text()); }
+    }
+}
+
+export component Logs inherits Rectangle {
+    private property <int> limit: 400;
+    private property <int> count: min(limit, MonitorState.entries.length);
+    private property <int> total: MonitorState.history.length;
+    private property <string> warnings: total > 0 ? MonitorState.history[total - 1].down : "0";
+    private property <string> errors: total > 0 ? MonitorState.history[total - 1].up : "0";
+    private property <bool> follow: true;
+    private property <bool> at-bottom: true;
+    private property <length> extent: list.content-height;
+    private property <string> seq: MonitorState.sequence;
+    function latest() {
+        list.content-y = min(0px, list.visible-height - list.content-height);
+        root.at-bottom = true;
+    }
+    function refilter() {
+        root.limit = 400;
+        MonitorState.filter();
+        if root.follow { root.latest(); } else { list.content-y = 0px; }
+    }
+    changed extent => { if root.follow && root.at-bottom { root.latest(); } }
+    changed seq => { if root.follow && root.at-bottom { root.latest(); } }
     VerticalLayout {
-        spacing: 14px;
-        Panel {
-            vertical-stretch: 0;
-            VerticalLayout {
-                padding: 16px; spacing: 12px;
-                HorizontalLayout {
-                    height: 40px; spacing: 10px;
-                    Search {
-                        query <=> MonitorState.log-query;
-                        hint: Shell.ru ? "Поиск по журналу" : "Search logs";
-                        edited => { MonitorState.filter(); }
-                    }
-                    ComboBox {
-                        accessible-label: Shell.ru ? "Источник" : "Source";
-                        width: 164px; model: MonitorState.sources; current-index <=> MonitorState.source;
-                        selected => { MonitorState.filter(); }
-                    }
-                    ComboBox {
-                        accessible-label: Shell.ru ? "Уровень" : "Level";
-                        width: 170px; model: Shell.ru ? ["Все уровни", "Предупр. и выше", "Ошибки"] : ["All levels", "Warnings +", "Errors"];
-                        current-index <=> MonitorState.level; selected => { MonitorState.filter(); }
-                    }
-                }
-                HorizontalLayout {
-                    height: 36px; spacing: 10px;
-                    Toggle {
-                        cross-axis-self-alignment: center;
-                        accessible-label: verbose-title.text;
-                        checked: MonitorState.verbose; enabled: !Shell.busy;
-                        toggled => { MonitorState.toggle-verbose(); }
-                    }
-                    verbose-title := Label {
-                        font-size: 14px; horizontal-stretch: 1; min-width: 0px;
-                        text: Shell.ru ? "Подробный лог" : "Verbose log";
-                    }
-                    Action {
-                        width: 116px; compact: true; selected: MonitorState.paused;
-                        caption: MonitorState.paused ? (Shell.ru ? "Продолжить" : "Resume") : (Shell.ru ? "Пауза" : "Pause");
-                        activated => { MonitorState.paused = !MonitorState.paused; }
-                    }
-                    Action {
-                        width: 172px; compact: true; enabled: MonitorState.entries.length > 0;
-                        caption: Shell.ru ? "Копировать сводку" : "Copy summary";
-                        activated => { clipper.put(MonitorState.log-text()); }
-                    }
-                    Action {
-                        width: 156px; compact: true; primary: true; enabled: !Shell.busy && !MonitorState.saving;
-                        caption: MonitorState.saving ? (Shell.ru ? "Сохранение…" : "Saving…")
-                            : (Shell.ru ? "Сохранить отчёт" : "Save diagnostics");
-                        activated => { MonitorState.export-report(); }
-                    }
-                }
-                if MonitorState.export-message != "": Text {
-                    text: MonitorState.export-message; wrap: char-wrap; min-width: 0px;
-                    color: #b7a7ff; font-size: 13px;
+        spacing: 10px;
+        Note {
+            text: Shell.ru ? "Отчёт содержит сведения о системе, настройках, движках и последние записи журнала. Серверы, ключи и публичные IP скрыты. Перед отправкой проверьте содержимое."
+                : "The report includes system details, settings, engines and recent logs. Servers, keys and public IPs are masked. Review the report before sharing.";
+        }
+        if MonitorState.export-message != "": Note {
+            text: MonitorState.export-message; color: #b7a7ff; wrap: char-wrap;
+        }
+        HorizontalLayout {
+            height: 38px; spacing: 10px;
+            Search {
+                query <=> MonitorState.log-query; hint: Shell.ru ? "Поиск по журналу…" : "Search the log…";
+                edited => { root.refilter(); }
+            }
+            HorizontalLayout {
+                spacing: 2px;
+                for level[i] in (Shell.ru ? ["Все", "Предупреждения", "Ошибки"] : ["All", "Warnings", "Errors"]): Action {
+                    width: i == 0 ? 50px : i == 1 ? (Shell.ru ? 184px : 132px) : 114px;
+                    compact: true; selected: MonitorState.level == i;
+                    caption: level + (i == 1 && root.warnings != "0" ? " (\{root.warnings})"
+                        : i == 2 && root.errors != "0" ? " (\{root.errors})" : "");
+                    activated => { MonitorState.level = i; root.refilter(); }
                 }
             }
         }
-        Journal {
-            logs: true; rows: MonitorState.entries;
-            empty: Shell.ru ? "Нет записей" : "No entries";
-            hint: MonitorState.history.length > 0 ? (Shell.ru ? "Попробуйте изменить фильтры." : "Try changing the filters.")
-                : MonitorState.paused ? (Shell.ru ? "Обновление приостановлено." : "Updates are paused.")
-                : (Shell.ru ? "Здесь появятся события приложения." : "Application events will appear here.");
-            HorizontalLayout {
-                spacing: 12px; cross-axis-alignment: center;
-                Heading { text: Shell.ru ? "События" : "Events"; }
-                Hint { text: "\{MonitorState.entries.length} / \{MonitorState.history.length}"; }
-                Badge {
-                    tone: MonitorState.paused ? 2 : 1;
-                    caption: MonitorState.paused ? (Shell.ru ? "Пауза" : "Paused") : (Shell.ru ? "Обновляется" : "Live");
+        HorizontalLayout {
+            height: 36px; spacing: 10px; cross-axis-alignment: center;
+            ComboBox {
+                accessible-label: Shell.ru ? "Источник" : "Source";
+                width: 164px; height: 36px; model: MonitorState.sources; current-index <=> MonitorState.source;
+                selected => { root.refilter(); }
+            }
+            Toggle {
+                accessible-label: verbose-title.text;
+                checked: MonitorState.verbose; enabled: !Shell.busy;
+                toggled => { MonitorState.toggle-verbose(); }
+            }
+            verbose-title := Hint { text: Shell.ru ? "Каждое соединение" : "Every connection"; }
+            Toggle {
+                accessible-label: follow-title.text; checked: root.follow;
+                toggled => { root.follow = !root.follow; if root.follow { root.latest(); } }
+            }
+            follow-title := Hint { text: Shell.ru ? "Следить" : "Follow"; }
+            Rectangle { horizontal-stretch: 1; }
+            Action {
+                width: 112px; height: 34px; compact: true; selected: MonitorState.paused;
+                caption: MonitorState.paused ? (Shell.ru ? "Продолжить" : "Resume") : (Shell.ru ? "Пауза" : "Pause");
+                activated => { MonitorState.paused = !MonitorState.paused; }
+            }
+        }
+        HorizontalLayout {
+            height: root.count < MonitorState.entries.length && root.limit < 2000 ? 32px : 18px;
+            if root.count < MonitorState.entries.length && root.limit < 2000: Action {
+                width: 246px; compact: true; caption: Shell.ru ? "Показать более ранние записи" : "Show older entries";
+                activated => {
+                    root.at-bottom = false;
+                    root.limit += 400;
+                    list.content-y = 0px;
                 }
-                Hint {
-                    horizontal-stretch: 1; horizontal-alignment: right;
-                    text: Shell.ru ? "Новые сверху · UTC" : "Newest first · UTC";
+            }
+            Hint {
+                horizontal-stretch: 1; horizontal-alignment: right;
+                text: "\{root.count} / \{MonitorState.entries.length} · UTC";
+            }
+        }
+        Panel {
+            vertical-stretch: 1; min-height: 120px; background: #07080d;
+            if root.count == 0: Hint {
+                horizontal-alignment: center;
+                text: root.total > 0 ? (Shell.ru ? "Под фильтры ничего не подходит" : "No lines match the filters")
+                    : MonitorState.paused ? (Shell.ru ? "Обновление приостановлено" : "Updates paused")
+                    : (Shell.ru ? "Пока пусто" : "Nothing yet");
+            }
+            list := ListView {
+                x: 1px; y: 6px; width: parent.width - 2px; height: parent.height - 12px;
+                scrolled => { root.at-bottom = self.content-height + self.content-y - self.visible-height < 40px; }
+                for i in root.count: LogLine {
+                    entry: MonitorState.entries[MonitorState.entries.length - root.count + i];
+                    pick-source(index) => {
+                        MonitorState.source = MonitorState.source == index ? 0 : index;
+                        root.refilter();
+                    }
                 }
             }
         }

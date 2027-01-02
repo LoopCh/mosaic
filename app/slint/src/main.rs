@@ -12,6 +12,7 @@ use std::{
 };
 
 mod config;
+mod connections;
 mod monitor;
 mod nodes;
 #[path = "../../src-tauri/src/single.rs"]
@@ -20,7 +21,7 @@ mod tray;
 
 slint::slint! {
     #[edition = "1.19"]
-    export { Dashboard, Shell, NodesState, MonitorState, ConfigState, ServerRow, SubscriptionRow, MonitorRow, ConfigRule, ConfigOption } from "ui.slint";
+    export { Dashboard, Shell, RouteRow, TrafficState, TrafficRow, NodesState, MonitorState, ConfigState, ServerRow, SubscriptionRow, MonitorRow, ConfigRule, ConfigOption } from "ui.slint";
 }
 
 fn text(ru: bool, r: &'static str, e: &'static str) -> &'static str {
@@ -41,7 +42,7 @@ use monitor::bytes;
 
 struct Traffic {
     previous: Option<(std::time::Instant, u64, u64)>,
-    samples: [[u64; 60]; 2],
+    samples: [[u64; 120]; 2],
 }
 
 impl Traffic {
@@ -58,39 +59,42 @@ impl Traffic {
         let b = rate(down.saturating_sub(received));
         sh.set_upload_rate(format!("{}/s", bytes(a)).into());
         sh.set_download_rate(format!("{}/s", bytes(b)).into());
-        for (index, rate) in [a, b].into_iter().enumerate() {
-            let data = &mut self.samples[index];
-            if rate == 0 && data.iter().all(|n| *n == 0) {
-                continue;
-            }
-            data.rotate_left(1);
-            data[59] = rate;
-            if index == 0 {
-                sh.set_sent(chart(data, [178, 151, 255]));
-            } else {
-                sh.set_traffic(chart(data, [84, 201, 255]));
-            }
+        if a == 0 && b == 0 && self.samples.iter().flatten().all(|n| *n == 0) {
+            return;
         }
+        for (data, rate) in self.samples.iter_mut().zip([a, b]) {
+            data.rotate_left(1);
+            data[119] = rate;
+        }
+        let peak = self
+            .samples
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or_default()
+            .max(1024);
+        sh.set_peak(format!("{}/s", bytes(peak)).into());
+        sh.set_sent(chart(&self.samples[0], peak as f32, [244, 114, 182]));
+        sh.set_traffic(chart(&self.samples[1], peak as f32, [56, 189, 248]));
     }
 }
 
-// One small raster per direction per second. Interpolate between consecutive
-// readings, keeping the envelope inside the actual peak of the last minute.
-fn chart(samples: &[u64; 60], rgb: [u8; 3]) -> slint::Image {
-    let peak = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
-    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(591, 96);
+// Both directions share one scale and the same two-minute time axis.
+fn chart(samples: &[u64; 120], peak: f32, rgb: [u8; 3]) -> slint::Image {
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(596, 96);
     let pixels = buffer.make_mut_bytes();
     let mut previous = 0.;
-    for x in 0..591 {
-        let i = x / 10;
-        let t = (x % 10) as f32 / 10.;
-        let y =
-            93. - 90. * (samples[i] as f32 * (1. - t) + samples[(i + 1).min(59)] as f32 * t) / peak;
+    for x in 0..596 {
+        let i = x / 5;
+        let t = (x % 5) as f32 / 5.;
+        let y = 93.
+            - 90. * (samples[i] as f32 * (1. - t) + samples[(i + 1).min(119)] as f32 * t) / peak;
         if x == 0 {
             previous = y;
         }
         for row in (y.min(previous) as usize).saturating_sub(1)..96 {
-            let pixel = &mut pixels[(row * 591 + x) * 4..][..4];
+            let pixel = &mut pixels[(row * 596 + x) * 4..][..4];
             pixel[..3].copy_from_slice(&rgb);
             pixel[3] = if row as f32 <= y.max(previous) + 1. {
                 240
@@ -136,30 +140,36 @@ fn refresh(ui: &Dashboard, s: &Snapshot) {
         .find(|n| Some(&n.node.id) == s.selected.as_ref())
     {
         let name = safe_name(&n.node.name);
-        sh.set_country(nodes::country(name).into());
-        let clean = name.trim_matches(|c: char| c.is_whitespace() || ('🇦'..='🇿').contains(&c));
+        sh.set_avatar(nodes::avatar(name).into());
         sh.set_node(
-            if clean.is_empty() {
+            if name.trim().is_empty() {
                 n.node.protocol.name()
             } else {
-                clean
+                name
             }
             .into(),
         );
-        sh.set_protocol(
-            format!(
-                "{}   ·   {}",
-                n.node.protocol.name(),
-                n.effective.map(|k| k.label()).unwrap_or("—")
-            )
-            .into(),
-        );
+        sh.set_engine(n.effective.map(|k| k.label()).unwrap_or("—").into());
+        sh.set_protocol(n.summary.as_str().into());
     } else {
         sh.set_node(Default::default());
-        sh.set_country(Default::default());
+        sh.set_avatar(Default::default());
         sh.set_protocol(Default::default());
+        sh.set_engine(Default::default());
     }
     sh.set_port(s.status.listen_port.unwrap_or(s.settings.listen_port) as i32);
+    let lan = if s.status.connected {
+        s.status.lan
+    } else {
+        s.settings.allow_lan
+    };
+    let address = if lan {
+        s.lan_ip.as_deref().unwrap_or("LAN")
+    } else {
+        "127.0.0.1"
+    };
+    sh.set_listen(format!("{address}:{}", sh.get_port()).into());
+    sh.set_dns_protected(s.status.dns_protected);
     sh.set_updatable(s.engine_updates);
     sh.set_updated(s.engines_updated);
     for engine in &s.engines {
@@ -182,6 +192,37 @@ fn refresh(ui: &Dashboard, s: &Snapshot) {
         } else {
             sh.set_singbox(line.into())
         }
+    }
+    if s.status.routes.iter().any(|r| !r.main) {
+        let routes = s
+            .status
+            .routes
+            .iter()
+            .map(|r| {
+                let mut labels: Vec<_> = r.rules.iter().take(3).map(|v| v.as_str()).collect();
+                if r.everything_else {
+                    labels.push(text(ru, "Остальное", "Everything else"));
+                }
+                let status = match (s.status.connected, r.state) {
+                    (false, _) => "—".to_owned(),
+                    (_, "down") => text(ru, "Недоступен", "Down").to_owned(),
+                    (_, "ok") => {
+                        r.ms.map_or_else(|| "OK".to_owned(), |ms| format!("{ms} ms"))
+                    }
+                    _ => text(ru, "Проверить", "Test").to_owned(),
+                };
+                RouteRow {
+                    id: r.id.as_str().into(),
+                    name: safe_name(&r.name).into(),
+                    rules: labels.join(", ").into(),
+                    status: status.into(),
+                    down: r.state == "down",
+                }
+            })
+            .collect::<Vec<_>>();
+        sh.set_routes(slint::ModelRc::new(slint::VecModel::from(routes)));
+    } else {
+        sh.set_routes(Default::default());
     }
     nodes::refresh(ui, s);
     config::refresh(ui, s);
@@ -226,6 +267,7 @@ fn telemetry(ui: &Dashboard, ctl: &Controller) -> bool {
     let online = since.is_some();
     sh.set_connected(online);
     sh.set_degraded(online && (degraded || partial));
+    sh.set_partial(online && !degraded && partial);
     sh.set_blocked(kill == "blocking");
     sh.set_status(
         match (online, degraded, kill) {
@@ -236,6 +278,38 @@ fn telemetry(ui: &Dashboard, ctl: &Controller) -> bool {
                 text(ru, "Часть маршрутов недоступна", "Some routes unavailable")
             }
             (true, false, _) => text(ru, "Подключено", "Connected"),
+        }
+        .into(),
+    );
+    sh.set_kill(kill.into());
+    if cfg!(windows) {
+        sh.set_mode_hint(match sh.get_mode().as_str() {
+            "tun" => text(ru, "TUN направляет системный трафик через Mosaic. Нужны права администратора и Wintun.", "TUN routes system traffic through Mosaic. Requires administrator rights and Wintun."),
+            "system_proxy" => text(ru, "Mosaic изменяет настройки прокси Windows для поддерживающих их приложений.", "Mosaic changes Windows proxy settings for apps that use them."),
+            _ => "",
+        }.into());
+    }
+
+    sh.set_ping(
+        latency
+            .filter(|_| online)
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".into())
+            .into(),
+    );
+    let elapsed = since.map_or(0, |start| {
+        mosaic_core::util::now_ms().saturating_sub(start) / 1000
+    });
+    sh.set_uptime(
+        if elapsed < 3600 {
+            format!("{}:{:02}", elapsed / 60, elapsed % 60)
+        } else {
+            format!(
+                "{}:{:02}:{:02}",
+                elapsed / 3600,
+                elapsed / 60 % 60,
+                elapsed % 60
+            )
         }
         .into(),
     );
@@ -500,8 +574,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     nodes::bind(&ui, &bridge);
     config::bind(&ui, &bridge);
     monitor::bind(&ui, &bridge);
+    connections::bind(&ui, &ctl);
     let commands = bridge.clone();
     sh.on_command(move |cmd| commands.command(&cmd));
+    let tests = bridge.clone();
+    sh.on_test_route(move |id| tests.send("test_latency", json!({"ids":[id.as_str()]})));
     refresh(&ui, &initial);
     telemetry(&ui, &ctl);
     let auto = initial.settings.auto_connect;
@@ -527,9 +604,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = bridge.clone();
     let mut icon = false;
     let mut slow = false;
+    let mut route_refresh = std::time::Instant::now();
     let mut traffic = Traffic {
         previous: None,
-        samples: [[0; 60]; 2],
+        samples: [[0; 120]; 2],
     };
     timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let Some(ui) = worker.ui.upgrade() else {
@@ -561,7 +639,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if shown {
-            if telemetry(&ui, &worker.ctl) && !sh.get_busy() {
+            let routes_due = sh.get_page() == "home"
+                && sh.get_connected()
+                && slint::Model::row_count(&sh.get_routes()) > 0
+                && route_refresh.elapsed() >= Duration::from_secs(20);
+            if (telemetry(&ui, &worker.ctl) || routes_due) && !sh.get_busy() {
+                route_refresh = std::time::Instant::now();
                 worker.send("refresh", json!({}));
             }
             if matches!(sh.get_page().as_str(), "conns" | "logs") {
@@ -571,9 +654,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if shown && sh.get_page() == "home" && sh.get_connected() {
             traffic.sample(&sh, &worker.ctl);
         } else if traffic.previous.take().is_some() {
-            traffic.samples.fill([0; 60]);
+            traffic.samples.fill([0; 120]);
             sh.set_sent(Default::default());
             sh.set_traffic(Default::default());
+            sh.set_peak(Default::default());
             sh.set_upload_rate(Default::default());
             sh.set_download_rate(Default::default());
         }

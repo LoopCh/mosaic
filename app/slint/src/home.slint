@@ -1,146 +1,329 @@
-import { Shell, Action, Label, Panel } from "common.slint";
-import { Avatar } from "flags.slint";
+import { Shell } from "common.slint";
+import { NodesState } from "nodes.slint";
 
-component Mosaic inherits Rectangle {
-    property <length> unit: self.width / 22;
-    property <[int]> order: [2,8,12,6,10,0,4,14,15,5,1,11,7,13,9,3];
-    property <[color]> palette: [#9475ff,#7859fa,#55ceff,#39b6fb,
-        #7756ee,#a089ff,#309de7,#64daff,#3de0b0,#2cba93,#f980bb,#db5ca7,
-        #21b995,#5ae5bc,#e663ab,#ffa1cc];
-    background: tap.has-hover ? #302957 : #191931;
-    border-color: Shell.blocked || Shell.degraded ? Shell.tint : tap.has-hover ? #ae98ff : #625296;
-    border-width: 1px; border-radius: 4 * unit;
-    for shade[i] in root.palette: Rectangle {
-        property <bool> lit: Shell.connecting ? root.order[i] < Shell.lit : Shell.connected;
-        property <float> wave: Shell.shown && Shell.connecting && !self.lit
-            ? (1 + sin(360deg * (mod(animation-tick(), 1200ms) / 1200ms) - root.order[i] * 22deg)) / 2 : 0;
-        property <length> side: root.unit * (tap.pressed ? 3.5 : lit || tap.has-hover ? 4.25 : 3.9 + wave * 0.3);
-        x: (3.5 + mod(i, 4) * 5) * root.unit - self.width / 2;
-        y: (3.5 + floor(i / 4) * 5) * root.unit - self.height / 2;
-        width: side; height: side; border-radius: root.unit * 1.15;
-        background: shade;
-        opacity: lit || tap.has-hover ? 1 : 0.65 + wave * 0.35;
-        animate side { duration: 180ms; easing: ease-out; }
-        animate opacity { duration: 150ms; }
-    }
-    tap := TouchArea { enabled: !Shell.busy; mouse-cursor: pointer; clicked => { Shell.connect-button(); } }
+import { Clickable, HeroButton, Mosaic } from "home-controls.slint";
+
+component Card inherits Rectangle {
+    background: #11141e;
+    border-radius: 16px; border-width: 1px; border-color: #ffffff12;
 }
 
-component Metric inherits Panel {
-    in property <bool> upload;
-    property <color> accent: upload ? #b297ff : #54c9ff;
-    VerticalLayout {
-        padding: 16px; spacing: 5px;
-        HorizontalLayout {
-            height: 22px; spacing: 7px;
-            Image { width: 18px; source: root.upload ? @image-url("icons/up.svg") : @image-url("icons/down.svg"); colorize: root.accent; }
-            Label { horizontal-stretch: 1; text: root.upload ? (Shell.ru ? "Отправлено" : "Sent") : (Shell.ru ? "Получено" : "Received"); color: #b6bed6; font-size: 14px; }
-            Label { text: root.upload ? Shell.up : Shell.down; color: #a4acc7; font-size: 13px; }
-        }
-        Label { height: 28px; text: self.rate == "" ? "0 B/s" : self.rate;
-            property <string> rate: root.upload ? Shell.upload-rate : Shell.download-rate;
-            font-size: 21px; font-weight: 700; color: root.accent; }
-        Rectangle {
-            vertical-stretch: 1;
-            for i in 3: Rectangle { y: i * (parent.height - 1px) / 2; height: 1px; background: #ffffff0e; }
-            Image { x: 0px; source: root.upload ? Shell.sent : Shell.traffic; image-fit: fill; width: 100%; height: 100%; }
-            Rectangle { y: parent.height - 2px; height: 2px; background: root.accent.with-alpha(0.35); }
-        }
+component Small inherits Text {
+    color: #8a90a8; font-size: 12px;
+    vertical-alignment: center;
+}
+
+global HomeText {
+    out property <string> address: Shell.listen == "" ? "127.0.0.1:" + Shell.port : Shell.listen;
+    out property <string> online: Shell.connected && Shell.uptime != ""
+        ? (Shell.ru ? "в сети " : "online ") + Shell.uptime : "—";
+    out property <string> ping: Shell.ping == "—" ? "" : Shell.ping.replace-all(" ms", "").replace-all(" мс", "");
+    out property <string> via: Shell.mode == "tun" ? (Shell.ru ? "TUN: весь трафик системы" : "TUN: all system traffic") + " · " + (Shell.dns-protected ? (Shell.ru ? "DNS защищён" : "DNS protected") : (Shell.ru ? "DNS не защищён" : "DNS not protected"))
+        : (Shell.mode == "proxy" ? (Shell.ru ? "прокси " : "proxy ") : (Shell.ru ? "системный прокси " : "system proxy ")) + address;
+    out property <string> meta: online + (ping == "" ? "" : (Shell.ru ? " · сервер отвечает за " + ping + " мс" : " · server answers in " + ping + " ms"))
+        + (Shell.kill == "armed" ? (Shell.ru ? " · kill switch включён" : " · kill switch on") : "");
+    public pure function units(value: string) -> string {
+        let formatted = value.replace-all("iB", "B").replace-all(".0 B", " B");
+        return Shell.ru ? formatted.replace-all("KB", "КБ").replace-all("MB", "МБ").replace-all("GB", "ГБ")
+            .replace-all("TB", "ТБ").replace-all(" B", " Б").replace-all("/s", "/с") : formatted;
     }
 }
 
-component Mode inherits Action {
+component Hero inherits Card {
+    private property <bool> extra: !Shell.connecting && (Shell.degraded || Shell.blocked);
+    private property <length> body-width: self.width - 50px;
+    private property <color> glow: Shell.blocked ? #f871711f : Shell.degraded ? #fbbf2424 : Shell.connected ? #7c5cff38 : #7c5cff1a;
+    height: max(470px, meta.y + meta.height + 27px);
+    clip: true;
+    Rectangle {
+        width: root.width; height: root.height;
+        x: 0px; y: -0.22 * root.height;
+        background: @radial-gradient(circle, root.glow 0%, transparent 78%);
+    }
+    Mosaic {
+        x: (parent.width - self.width) / 2; y: self.hovered ? 40px : 41px;
+        drop-shadow-color: Shell.connected ? #7c5cff40 : #00000073;
+        drop-shadow-blur: Shell.connected ? 40px : 50px;
+        drop-shadow-offset-y: Shell.connected ? 0px : 18px;
+        transform-scale: self.hovered ? 1.015 : 1;
+        animate transform-scale, y { duration: 150ms; }
+    }
+    title := Text {
+        y: 252px; width: root.body-width; height: self.preferred-height;
+        horizontal-alignment: center; wrap: word-wrap;
+        font-size: 24px; font-weight: 680; letter-spacing: -0.24px;
+        color: Shell.blocked ? #f87171 : Shell.degraded ? #fbbf24 : Shell.connected ? white : #e8eaf4;
+        text: Shell.connecting ? (Shell.ru ? "Подключение…" : "Connecting…")
+            : Shell.blocked ? (Shell.ru ? "Интернет заблокирован" : "Internet blocked")
+            : Shell.partial ? Shell.status
+            : Shell.degraded ? (Shell.ru ? "Нет связи через сервер" : "No connection through the server")
+            : Shell.connected ? (Shell.ru ? "Подключено" : "Connected") : (Shell.ru ? "Отключено" : "Disconnected");
+    }
+    sub := Text {
+        y: title.y + title.height + 6px; width: min(420px, root.body-width);
+        height: min(76px, max(20px, self.preferred-height));
+        color: #8a90a8; font-size: 14px; horizontal-alignment: center;
+        wrap: word-wrap; overflow: elide;
+        text: Shell.connecting ? Shell.node
+            : Shell.blocked ? (Shell.ru ? "Kill switch: туннель отключился не по вашей команде, поэтому трафик заблокирован, чтобы не было утечки."
+                : "Kill switch: the tunnel went down without you disconnecting, so traffic is blocked to keep it from leaking.")
+            : Shell.partial ? (Shell.ru ? "Проверьте серверы, указанные в правилах." : "Check the servers used by routing rules.")
+            : Shell.degraded ? (Shell.ru ? "«" + Shell.node + "» перестал отвечать. Трафик не проходит — выберите другой узел."
+                : "“" + Shell.node + "” stopped answering. Traffic is not getting through — choose another node.")
+            : Shell.connected ? HomeText.via
+            : Shell.node == "" ? (Shell.ru ? "Добавьте узел во вкладке «Узлы»" : "Add a node on the Nodes tab")
+            : (Shell.ru ? "Готово: " : "Ready: ") + Shell.node;
+    }
+    if Shell.connecting: VerticalLayout {
+        y: sub.y + sub.height + 16px; width: min(root.body-width, 268px);
+        alignment: start; spacing: 7px;
+        for step[i] in (Shell.lit >= 15 ? [6,10,13,15] : [6,10,13]): Rectangle {
+            height: 19px;
+            Rectangle {
+                x: 0px; width: 10px; height: 10px; border-radius: 5px;
+                border-width: 2px; border-color: Shell.lit > step ? #34d399 : Shell.lit == step ? #38bdf8 : #3a3f52;
+                background: Shell.lit > step ? #34d399 : transparent;
+            }
+            Text {
+                x: 20px; width: parent.width - 20px; font-size: 14px; overflow: elide;
+                color: Shell.lit == step ? #e8eaf4 : #8a90a8;
+                text: i == 0 ? (Shell.ru ? "Запуск ядер" : "Starting engines")
+                    : i == 1 ? (Shell.ru ? "Проверка «" + Shell.node + "»" : "Checking “" + Shell.node + "”")
+                    : i == 3 ? (Shell.ru ? "Проверка DNS" : "Checking DNS")
+                    : Shell.mode == "tun" ? (Shell.ru ? "Включение TUN" : "Turning on TUN")
+                    : Shell.mode == "proxy" ? (Shell.ru ? "Запуск локального прокси" : "Opening the local proxy")
+                    : (Shell.ru ? "Включение системного прокси" : "Switching the system proxy");
+            }
+        }
+    }
+    main := HeroButton {
+        visible: !Shell.connecting;
+        y: sub.y + sub.height + 18px + (self.pressed ? 1px : 0px);
+        primary: !Shell.connected || Shell.degraded; big: !root.extra;
+        caption: Shell.degraded ? (Shell.ru ? "Выбрать узел" : "Choose a node")
+            : Shell.connected ? (Shell.ru ? "Отключить" : "Disconnect")
+            : Shell.node == "" ? (Shell.ru ? "Добавить" : "Add") : (Shell.ru ? "Подключить" : "Connect");
+        activated => { if Shell.degraded { Shell.page = "nodes"; } else { Shell.connect-button(); } }
+    }
+    secondary := HeroButton {
+        visible: root.extra;
+        y: main.y + main.height + 8px;
+        caption: Shell.blocked ? (Shell.ru ? "Разблокировать интернет" : "Unblock the internet")
+            : (Shell.ru ? "Отключить" : "Disconnect");
+        activated => { Shell.command(Shell.blocked ? "release_kill_switch" : "disconnect"); }
+    }
+    meta := Small {
+        y: (root.extra ? secondary.y + secondary.height : main.y + main.height) + 12px;
+        width: min(440px, root.body-width); height: max(16px, self.preferred-height);
+        horizontal-alignment: center; wrap: word-wrap;
+        text: !Shell.connected || Shell.connecting ? "" : Shell.degraded ? HomeText.via : HomeText.meta;
+    }
+}
+
+component Server inherits Clickable {
+    private property <bool> empty: Shell.node == "";
+    private property <bool> missing: Shell.engine == "" || Shell.engine == "—";
+    private property <bool> xray: Shell.engine.to-lowercase() == "xray";
+    enabled: true;
+    accessible-label: name.text + " " + change.text;
+    activated => {
+        if NodesState.total == 0 { Shell.page = "nodes"; }
+        else {
+            NodesState.pick-query = "";
+            NodesState.find("");
+            NodesState.picking = true;
+        }
+    }
+    background: self.hovered ? #161a26 : #11141e;
+    border-width: 1px; border-radius: 16px; border-color: self.hovered ? #ffffff1f : #ffffff12;
+    animate background, border-color { duration: 200ms; }
+    height: max(81px, 38px + name.height + details.height);
+    if !root.empty: Rectangle {
+        x: 19px; width: 42px; height: 42px; border-radius: 12px;
+        background: @linear-gradient(135deg, #7c5cff59, #38bdf840);
+        Text { text: Shell.avatar; color: #e8eaf4; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    name := Text {
+        x: root.empty ? 19px : 75px; y: 17px;
+        width: change.x - self.x - (root.empty || HomeText.ping == "" ? 14px : 73px);
+        height: self.preferred-height; overflow: elide;
+        font-size: 16px; font-weight: 600; color: #e8eaf4;
+        text: root.empty ? (Shell.ru ? "Нет узлов" : "No nodes") : Shell.node;
+    }
+    details := Text {
+        x: name.x; y: name.y + name.height + 4px;
+        width: root.empty ? name.width : max(0px, min(self.preferred-width, name.width - badge.width - 4px));
+        height: root.empty ? self.preferred-height : max(21px, self.preferred-height);
+        font-size: root.width < 400px ? 12px : 14px; color: #8a90a8; vertical-alignment: center;
+        wrap: root.empty ? TextWrap.word-wrap : TextWrap.no-wrap; overflow: elide;
+        text: root.empty ? (Shell.ru ? "Импортируйте ссылку или подписку" : "Import a link or a subscription")
+            : Shell.protocol + " ·";
+    }
+    badge := Rectangle {
+        visible: !root.empty;
+        x: details.x + details.width + 4px; y: details.y;
+        height: engine.preferred-height + 6px; width: engine.preferred-width + 16px; border-radius: self.height / 2;
+        background: root.missing ? #f8717126 : root.xray ? #7c5cff2e : #38bdf829;
+        engine := Text {
+            font-size: 11px; font-weight: 600; letter-spacing: 0.2px;
+            color: root.missing ? #f87171 : root.xray ? #b7a6ff : #8fd8fb;
+            text: root.missing ? (Shell.ru ? "нет ядра" : "no engine") : Shell.engine;
+        }
+    }
+    if !root.empty && HomeText.ping != "": Small {
+        x: change.x - 84px; width: 70px; horizontal-alignment: right;
+        text: HomeText.ping + " ms";
+        color: HomeText.ping.to-float() < 300 ? #34d399 : HomeText.ping.to-float() < 800 ? #fbbf24 : #f87171;
+    }
+    change := Text {
+        x: root.width - self.width - 19px; width: self.preferred-width;
+        color: root.hovered ? #e8eaf4 : #8a90a8; font-size: 13px;
+        text: root.empty ? (Shell.ru ? "Добавить ＋" : "Add ＋") : (Shell.ru ? "Сменить ▾" : "Change ▾");
+    }
+}
+
+component Mode inherits Clickable {
     in property <string> mode;
-    selected: Shell.mode == mode;
+    in property <string> caption;
+    private property <bool> active: Shell.mode == mode;
+    accessible-label: caption;
     enabled: !Shell.busy && !Shell.connected;
-    opacity: self.enabled || self.selected ? 1 : 0.55;
-    activated => { Shell.command(mode); }
+    activated => { if !self.active { Shell.command(self.mode); } }
+    width: label.preferred-width + 28px; height: label.preferred-height + 16px;
+    border-radius: 9px;
+    background: active ? #1c2130 : transparent;
+    animate background { duration: 200ms; }
+    label := Text {
+        font-size: 14px; text: root.caption;
+        color: root.active || root.hovered ? #e8eaf4 : #8a90a8;
+        animate color { duration: 200ms; }
+    }
 }
 
-export component Home inherits VerticalLayout {
-    spacing: 14px;
-    HorizontalLayout {
-        vertical-stretch: 1; spacing: 14px;
-        Panel {
-            horizontal-stretch: 1;
-            background: @radial-gradient(circle, #352960 0%, #211e3d 56%, #151826 100%);
-            VerticalLayout {
-                x: 0px; width: 100%; height: 100%; alignment: center; spacing: parent.height > 405px ? 16px : 9px;
-                HorizontalLayout {
-                    alignment: center;
-                    Mosaic { width: min(182px, max(98px, root.height * 0.75 - 234px)); height: self.width; }
-                }
-                Label { text: Shell.connecting ? Shell.progress : Shell.status; font-size: 23px; font-weight: 700; horizontal-alignment: center; color: Shell.degraded || Shell.blocked ? Shell.tint : #f5f4ff; }
-                Label { text: Shell.details; color: #b6bed6; horizontal-alignment: center; font-size: 13px; }
-                HorizontalLayout {
-                  alignment: center;
-                  Action {
-                    width: 214px; height: 44px; border-radius: 22px;
-                    primary: !Shell.connected; enabled: !Shell.busy; danger: Shell.connected;
-                    glyph: @image-url("icons/power.svg");
-                    caption: Shell.connected ? (Shell.ru ? "Отключить" : "Disconnect") : Shell.node == "" ? (Shell.ru ? "Добавить сервер" : "Add server") : (Shell.ru ? "Подключить" : "Connect");
-                    activated => { Shell.connect-button(); }
-                  }
-                }
-                if Shell.blocked: HorizontalLayout {
-                    alignment: center;
-                    Action { width: 214px; enabled: !Shell.busy; caption: Shell.ru ? "Снять блокировку" : "Release kill switch"; activated => { Shell.command("release_kill_switch"); } }
-                }
-            }
-        }
-        VerticalLayout {
-            spacing: 12px; width: 43.5%;
-            Panel {
-                VerticalLayout {
-                    padding: 16px; spacing: 10px;
-                    Label { text: Shell.ru ? "Сервер" : "Server"; color: #a9b2cb; font-size: 14px; }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Avatar { code: Shell.country; }
-                        VerticalLayout {
-                            horizontal-stretch: 1; spacing: 3px;
-                            Label { text: Shell.node == "" ? (Shell.ru ? "Выбрать сервер" : "Choose server") : Shell.node; min-width: 0px; font-weight: 700; font-size: 16px; }
-                            if Shell.protocol != "": Label { text: Shell.protocol; color: #a7aec6; font-size: 13px; }
-                        }
-                        Image { width: 18px; source: @image-url("icons/right.svg"); colorize: #ad9aff; }
-                    }
-                }
-                border-color: choose.has-hover ? #8873ed : #292e42;
-                choose := TouchArea { mouse-cursor: pointer; clicked => { Shell.page = "nodes"; } }
-            }
-            Panel {
-                VerticalLayout {
-                    padding: 16px; spacing: 16px; alignment: center;
-                    HorizontalLayout {
-                        spacing: 7px; height: 22px;
-                        Image { width: 18px; source: @image-url("icons/shield.svg"); colorize: #a595ff; }
-                        Label { text: Shell.ru ? "Режим подключения" : "Connection mode"; font-weight: 600; }
-                    }
-                    Label {
-                        color: #a7aec6; font-size: 13px; wrap: word-wrap;
-                        text: Shell.connected ? (Shell.ru ? "Для смены режима отключите VPN." : "Disconnect to change mode.")
-                            : Shell.mode == "proxy" ? (Shell.ru ? "Укажите адрес прокси в приложениях." : "Set the proxy address in your apps.")
-                            : Shell.mode == "tun" ? (Shell.ru ? "Маршрутизация через виртуальный адаптер." : "Route traffic through a virtual adapter.")
-                            : (Shell.ru ? "Для приложений с поддержкой системного прокси." : "For apps that follow system proxy settings.");
-                    }
-                    HorizontalLayout {
-                        height: 36px; spacing: 6px;
-                        Mode { mode: "system_proxy"; compact: true; caption: Shell.ru ? "Системный" : "System proxy"; }
-                        Mode { mode: "proxy"; compact: true; caption: Shell.ru ? "Локальный" : "Local proxy"; }
-                        Mode { mode: "tun"; width: 54px; compact: true; caption: "TUN"; }
-                    }
-                }
-            }
-            Action {
-                height: 52px; glyph: @image-url("icons/conns.svg"); border-radius: 15px;
-                caption: (Shell.ru ? "Соединения   ·   " : "Connections   ·   ") + Shell.count;
-                activated => { Shell.page = "conns"; }
-            }
+component Modes inherits Card {
+    in property <string> hint-text;
+    height: hint.y + hint.height + 21px;
+    Rectangle {
+        x: 17px; y: 15px;
+        width: buttons.preferred-width + 10px; height: buttons.preferred-height + 10px;
+        border-radius: 12px; background: #161a26; border-width: 1px; border-color: #ffffff12;
+        buttons := HorizontalLayout {
+            x: 5px; y: 5px; width: self.preferred-width; height: self.preferred-height;
+            Mode { mode: "system_proxy"; caption: Shell.ru ? "Системный прокси" : "System proxy"; }
+            Mode { mode: "proxy"; caption: Shell.ru ? "Прокси" : "Proxy"; }
+            Mode { mode: "tun"; caption: "TUN"; }
         }
     }
-    HorizontalLayout {
-        height: 25%; spacing: 14px;
-        Metric {}
-        Metric { upload: true; }
+    hint := Small {
+        x: 17px; y: buttons.height + 33px; width: root.width - 34px;
+        height: self.preferred-height; wrap: word-wrap;
+        text: root.hint-text != "" ? root.hint-text
+            : Shell.mode == "tun" ? (Shell.ru ? "Весь трафик идёт через собственный TUN Mosaic. В первый раз система один раз спросит пароль."
+                : "All traffic goes through Mosaic’s own TUN. The first time, the system asks for your password once.")
+            : Shell.mode == "proxy" ? (Shell.ru ? "Только локальный прокси " + HomeText.address + " (SOCKS5 и HTTP). Укажите его в нужных приложениях — системные настройки не меняются."
+                : "Only a local proxy at " + HomeText.address + " (SOCKS5 and HTTP). Set it in the apps you need — system settings stay unchanged.")
+            : (Shell.ru ? "Mosaic прописывается как прокси рабочего стола (GNOME, KDE): браузеры и большинство приложений идут через него."
+                : "The desktop proxy settings (GNOME, KDE) are switched to Mosaic: browsers and most apps go through it.");
+    }
+}
+
+component Metric inherits Card {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> detail;
+    border-radius: 14px;
+    height: max(102px, footer.y + footer.height + 15px);
+    heading := Small { x: 17px; y: 15px; height: self.preferred-height; text: root.caption; }
+    number := Text {
+        x: 17px; y: heading.y + heading.height + 6px;
+        height: self.preferred-height; width: root.width - 34px;
+        text: root.value; color: #e8eaf4; font-size: min(22px, (root.width - 30px) / max(1, root.value.character-count * 0.62)); font-weight: 650;
+    }
+    footer := Small {
+        x: 17px; y: number.y + number.height + 2px; height: self.preferred-height;
+        text: root.detail;
+    }
+}
+
+component Chart inherits Card {
+    in property <string> peak;
+    height: graph.y + graph.height + 11px;
+    heading := HorizontalLayout {
+        x: 17px; y: 15px; width: root.width - 34px; height: self.preferred-height;
+        Small { text: Shell.ru ? "Трафик за 2 минуты" : "Traffic, last 2 minutes"; horizontal-stretch: 1; }
+        for up in [false, true]: Rectangle {
+            width: legend.preferred-width + 24px;
+            Rectangle { x: 10px; width: 10px; height: 3px; border-radius: 1.5px; background: up ? #f472b6 : #38bdf8; }
+            legend := Small { x: 24px; text: up ? (Shell.ru ? "отдача" : "upload") : (Shell.ru ? "загрузка" : "download"); }
+        }
+    }
+    graph := Rectangle {
+        x: 17px; y: heading.y + heading.height + 6px; width: root.width - 34px; height: 120px;
+        for i in 3: Rectangle { y: (i + 1) * 30px; height: 1px; background: #ffffff0d; }
+        Image { width: 100%; height: 100%; image-fit: fill; source: Shell.traffic; colorize: #38bdf8; }
+        Image { width: 100%; height: 100%; image-fit: fill; source: Shell.sent; colorize: #f472b6; }
+        Small {
+            x: 6px; y: 3px; font-size: 11px;
+            text: root.peak != "" ? HomeText.units(root.peak)
+                : Shell.traffic.width == 0 && Shell.sent.width == 0 ? (Shell.ru ? "1.00 КБ/с" : "1.00 KB/s") : "";
+        }
+    }
+}
+
+export component Home inherits Rectangle {
+    out property <length> body-height: max(hero.height, plot.y + plot.height);
+    in property <string> chart-peak;
+    in property <string> mode-hint;
+    private property <string> total: Shell.ru ? "всего " : "total ";
+    private property <string> zero: Shell.ru ? "0 Б/с" : "0 B/s";
+    hero := Hero {
+        x: 0px; y: 0px; width: max(320px, (root.width - 20px) / 2.2);
+    }
+    Rectangle {
+        x: hero.width + 20px; y: 0px; width: root.width - self.x;
+        server := Server { y: 0px; width: 100%; }
+        if Shell.routes.length > 0: Card {
+            y: server.height + 16px; width: 100%; height: 50px + Shell.routes.length * 49px;
+            Small { x: 17px; y: 12px; height: 20px; text: Shell.ru ? "Маршруты" : "Routes"; }
+            Clickable {
+                x: parent.width - 100px; y: 5px; width: 86px; height: 32px;
+                Small { text: Shell.ru ? "Правила →" : "Rules →"; color: #b6a8ff; }
+                activated => { Shell.page = "rules"; }
+            }
+            for route[i] in Shell.routes: Rectangle {
+                y: 39px + i * 49px; height: 48px; width: parent.width;
+                Text { x: 17px; y: 4px; height: 20px; width: parent.width - 135px; text: route.name; color: #e8eaf4; font-size: 14px; overflow: elide; }
+                Small { x: 17px; y: 25px; height: 16px; width: parent.width - 135px; text: route.rules; overflow: elide; }
+                Clickable {
+                    x: parent.width - 113px; width: 96px; height: 40px;
+                    enabled: Shell.connected && !Shell.busy;
+                    Small { text: route.status; color: route.down ? #f87171 : #a6b0ce; horizontal-alignment: right; }
+                    activated => { Shell.test-route(route.id); }
+                }
+            }
+        }
+        modes := Modes { y: server.height + 16px + (Shell.routes.length > 0 ? 66px + Shell.routes.length * 49px : 0px); width: 100%; hint-text: root.mode-hint; }
+        tiles := HorizontalLayout {
+            y: modes.y + modes.height + 16px; width: 100%; height: self.preferred-height; spacing: 12px;
+            Metric {
+                width: (tiles.width - 24px) / 3;
+                caption: Shell.ru ? "↓ Загрузка" : "↓ Download";
+                value: Shell.download-rate == "" ? root.zero : HomeText.units(Shell.download-rate);
+                detail: root.total + HomeText.units(Shell.down == "" ? "0 B" : Shell.down);
+            }
+            Metric {
+                width: (tiles.width - 24px) / 3;
+                caption: Shell.ru ? "↑ Отдача" : "↑ Upload";
+                value: Shell.upload-rate == "" ? root.zero : HomeText.units(Shell.upload-rate);
+                detail: root.total + HomeText.units(Shell.up == "" ? "0 B" : Shell.up);
+            }
+            Metric {
+                width: (tiles.width - 24px) / 3;
+                caption: Shell.ru ? "Соединения" : "Connections";
+                value: Shell.count == "" ? "0" : Shell.count;
+                detail: HomeText.online;
+            }
+        }
+        plot := Chart { y: tiles.y + tiles.height + 16px; width: 100%; peak: root.chart-peak; }
     }
 }

@@ -633,67 +633,7 @@ pub fn tick(ui: &Dashboard, ctl: &Controller) {
         "conns" => (),
         _ => return,
     }
-    let m = ui.global::<MonitorState>();
-    let ru = shell.get_ru();
-    let now = now_ms();
-    let mut rows = ctl.connections();
-    m.set_active(rows.iter().filter(|r| r.ended_ms.is_none()).count() as i32);
-    let query = m.get_query().trim().to_lowercase();
-    let active = m.get_active_only();
-    rows.retain(|r| {
-        (!active || r.ended_ms.is_none())
-            && (query.is_empty()
-                || [
-                    &r.host,
-                    &r.rule,
-                    &r.outbound,
-                    r.network,
-                    r.process.as_deref().unwrap_or_default(),
-                    r.engine.as_deref().unwrap_or_default(),
-                    r.error.as_deref().unwrap_or_default(),
-                ]
-                .iter()
-                .any(|s| s.to_lowercase().contains(&query))
-                || r.port.to_string().contains(&query))
-    });
-    match m.get_sort() {
-        1 => rows.sort_by_key(|r| std::cmp::Reverse(r.down)),
-        2 => rows.sort_by_key(|r| std::cmp::Reverse(r.up)),
-        3 => rows.sort_by(|a, b| a.host.cmp(&b.host)),
-        _ => rows.sort_by_key(|r| std::cmp::Reverse((r.started_ms, r.id))),
-    }
-    let rows = rows
-        .into_iter()
-        .map(|r| {
-            let (tone, status) = if r.error.is_some() {
-                (3, tr(ru, "Error", "Ошибка"))
-            } else if r.ended_ms.is_some() {
-                (0, tr(ru, "Closed", "Закрыто"))
-            } else {
-                (1, tr(ru, "Active", "Активно"))
-            };
-            let secs = r.ended_ms.unwrap_or(now).saturating_sub(r.started_ms) / 1000;
-            let mut detail = format!("{}   ·   {} → {}", r.network, r.rule, r.outbound);
-            if let Some(engine) = r.engine {
-                detail.push_str(&format!(" · {engine}"));
-            }
-            if let Some(process) = r.process {
-                detail.push_str(&format!(" · {process}"));
-            }
-            MonitorRow {
-                title: format!("{}:{}", r.host, r.port).into(),
-                status: status.into(),
-                tone,
-                detail: detail.into(),
-                down: bytes(r.down).into(),
-                up: bytes(r.up).into(),
-                elapsed: format!("{}:{:02}", secs / 60, secs % 60).into(),
-                extra: r.error.unwrap_or_default().into(),
-                ..Default::default()
-            }
-        })
-        .collect();
-    m.set_connections(model(rows));
+    ui.global::<crate::TrafficState>().invoke_refresh();
 }
 
 #[cfg(test)]

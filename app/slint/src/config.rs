@@ -11,7 +11,7 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(rows)).into()
 }
 
-const KINDS: [RuleKind; 8] = [
+pub(super) const KINDS: [RuleKind; 8] = [
     RuleKind::Domain,
     RuleKind::DomainSuffix,
     RuleKind::DomainKeyword,
@@ -167,7 +167,7 @@ fn valid_target(target: &str) -> bool {
         })
 }
 
-fn valid_rule(rule: &Rule) -> bool {
+pub(super) fn valid_rule(rule: &Rule) -> bool {
     if !valid_target(&rule.target) || rule.value.chars().any(char::is_control) {
         return false;
     }
@@ -618,6 +618,39 @@ fn edited_settings(
 
 pub fn bind(ui: &Dashboard, bridge: &Bridge) {
     let state = ui.global::<ConfigState>();
+    let weak = ui.as_weak();
+    state.on_preset(move |name| {
+        let Some(ui) = weak.upgrade() else { return };
+        let state = ui.global::<ConfigState>();
+        let mut rows: Vec<_> = state.get_rules().iter().collect();
+        let entry = |kind, value: &str, target| ConfigRule {
+            active: true,
+            kind,
+            value: value.into(),
+            target,
+        };
+        match name.as_str() {
+            "reset" => {
+                rows = Targets::new()
+                    .rows(&mosaic_core::rules::default_rules(), "proxy")
+                    .0;
+                state.set_fallback(0);
+            }
+            "ads" => rows.insert(0, entry(6, "category-ads-all", 2)),
+            country if country.len() == 2 && country.bytes().all(|c| c.is_ascii_alphabetic()) => {
+                let cc = country.to_ascii_lowercase();
+                let at = rows
+                    .iter()
+                    .position(|r| r.target != 1)
+                    .unwrap_or(rows.len());
+                rows.insert(at, entry(5, &cc, 1));
+                rows.insert(at, entry(1, if cc == "gb" { "uk" } else { &cc }, 1));
+            }
+            _ => return,
+        }
+        state.set_rules(model(rows));
+        state.invoke_rules_edited();
+    });
     let weak = ui.as_weak();
     state.on_export_profile(move || {
         let Some(ui) = weak.upgrade() else {

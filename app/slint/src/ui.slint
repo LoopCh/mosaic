@@ -1,14 +1,16 @@
-import { Shell, Action, Label, Panel } from "common.slint";
-export { Shell }
-import { Nodes, NodesState, ServerRow, SubscriptionRow } from "nodes.slint";
+import { Shell, Action, Label, Panel, RouteRow } from "common.slint";
+import { RuleDialog, Connections, TrafficState, TrafficRow } from "connections.slint";
+import { ScrollView } from "std-widgets.slint";
+export { Shell, TrafficState, TrafficRow, RouteRow }
+import { NodeSheet, NodesActions, Nodes, NodesState, ServerRow, SubscriptionRow } from "nodes.slint";
 import { Rules, SettingsPage, ConfigState, ConfigRule, ConfigOption } from "config.slint";
-import { SiteCheck, Logs, Connections, MonitorState, MonitorRow } from "monitor.slint";
+import { SiteCheck, Logs, MonitorState, MonitorRow } from "monitor.slint";
 export { NodesState, ConfigState, MonitorState, ServerRow, SubscriptionRow, ConfigRule, ConfigOption, MonitorRow }
 
 import { Home } from "home.slint";
 component Nav inherits Action {
     in property <string> target;
-    nav: true; height: 43px;
+    nav: true; height: 39px;
     selected: Shell.page == target;
     activated => { Shell.page = target; }
 }
@@ -38,62 +40,74 @@ component Engines inherits VerticalLayout {
     Rectangle { vertical-stretch: 1; }
 }
 export component Dashboard inherits Window {
-    title: "Mosaic · Slint 0.15.2 Beta";
+    title: "Mosaic · Slint 0.15.3 Beta";
     icon: @image-url("../../src-tauri/icons/128x128.png");
-    background: #0d0f18;
+    background: #0a0c13;
     preferred-width: 1180px; preferred-height: 760px;
     min-width: 960px; min-height: 650px;
     property <string> heading:
-            Shell.page == "home" ? (Shell.ru ? "Главная" : "Overview") :
-            Shell.page == "nodes" ? (Shell.ru ? "Серверы" : "Servers") :
+            Shell.page == "home" ? (Shell.ru ? "Главная" : "Home") :
+            Shell.page == "nodes" ? (Shell.ru ? "Узлы" : "Nodes") :
             Shell.page == "rules" ? (Shell.ru ? "Правила" : "Rules") :
             Shell.page == "conns" ? (Shell.ru ? "Соединения" : "Connections") :
             Shell.page == "check" ? (Shell.ru ? "Проверка сайта" : "Site check") :
             Shell.page == "engines" ? (Shell.ru ? "Движки" : "Engines") :
-            Shell.page == "logs" ? (Shell.ru ? "Журнал" : "Logs") :
+            Shell.page == "logs" ? (Shell.ru ? "Логи" : "Logs") :
             Shell.page == "settings" ? (Shell.ru ? "Настройки" : "Settings") : "Mosaic";
     HorizontalLayout {
+        x: 0px; y: 0px; width: 100%; height: 100%;
         Rectangle {
-            width: 208px; background: #121420;
+            width: root.width < 1080px ? 200px : 220px; background: @linear-gradient(180deg, #0e1019, #0b0d15);
             Rectangle { x: parent.width - 1px; width: 1px; background: #25283a; }
             VerticalLayout {
-                padding: 14px; spacing: 5px;
+                padding: 12px; padding-top: 18px; padding-bottom: 18px; spacing: 2px;
                 HorizontalLayout {
-                    height: 72px; spacing: 12px; padding-left: 12px;
-                    Rectangle { width: 34px;
-                        for c[i] in [#8567ff, #4bc7fb, #42dfb1, #ff85bc]: Rectangle {
-                            x: Math.mod(i, 2) * 18px; y: 19px + floor(i / 2) * 18px;
-                            width: 15px; height: 15px; border-radius: 5px; background: c;
+                    height: 52px; spacing: 10px; padding-left: 10px; padding-bottom: 18px;
+                    Rectangle { width: 28px;
+                        for c[i] in [#7c5cff, #38bdf8, #34d399, #f472b6]: Rectangle {
+                            x: 4px + Math.mod(i, 2) * 11px; y: 8px + floor(i / 2) * 11px;
+                            width: 9px; height: 9px; border-radius: 3px; background: c;
                         }
                     }
-                    Label { text: "Mosaic"; font-size: 24px; font-weight: 700; }
+                    Label { text: "Mosaic"; font-size: 18px; font-weight: 700; }
                 }
-                Nav { target: "home"; glyph: @image-url("icons/home.svg"); caption: Shell.ru ? "Главная" : "Overview"; }
-                Nav { target: "nodes"; glyph: @image-url("icons/nodes.svg"); caption: Shell.ru ? "Серверы" : "Servers"; }
+                Nav { target: "home"; glyph: @image-url("icons/power.svg"); caption: Shell.ru ? "Главная" : "Home"; }
+                Nav { target: "nodes"; glyph: @image-url("icons/nodes.svg"); caption: Shell.ru ? "Узлы" : "Nodes"; }
                 Nav { target: "rules"; glyph: @image-url("icons/rules.svg"); caption: Shell.ru ? "Правила" : "Rules"; }
                 Nav { target: "conns"; glyph: @image-url("icons/conns.svg"); caption: Shell.ru ? "Соединения" : "Connections"; }
                 Nav { target: "check"; glyph: @image-url("icons/check.svg"); caption: Shell.ru ? "Проверка сайта" : "Site check"; }
                 Nav { target: "engines"; glyph: @image-url("icons/engines.svg"); caption: Shell.ru ? "Движки" : "Engines"; }
-                Nav { target: "logs"; glyph: @image-url("icons/logs.svg"); caption: Shell.ru ? "Журнал" : "Logs"; }
+                Nav { target: "logs"; glyph: @image-url("icons/logs.svg"); caption: Shell.ru ? "Логи" : "Logs"; }
                 Nav { target: "settings"; glyph: @image-url("icons/settings.svg"); caption: Shell.ru ? "Настройки" : "Settings"; }
                 Rectangle { vertical-stretch: 1; }
                 Rectangle { height: 1px; background: #292e42; }
                 Action { height: 42px; nav: true; glyph: @image-url("icons/exit.svg"); caption: Shell.ru ? "Выход" : "Quit"; activated => { Shell.confirm-quit = true; } }
-                Label { height: 26px; text: "    Slint   ·   0.15.2 beta"; color: #919ab5; font-size: 13px; }
+                Panel { height: 62px; border-radius: 12px;
+                    HorizontalLayout { padding: 12px; spacing: 10px;
+                        Rectangle { width: 10px; Rectangle { y: (parent.height - 10px) / 2; height: 10px; background: Shell.connecting ? #38bdf8 : Shell.tint; border-radius: 5px; } }
+                        VerticalLayout {
+                            Label { text: Shell.connecting ? Shell.progress : Shell.status; font-size: 14px; min-width: 0px; }
+                            Label { text: Shell.connected ? Shell.node : "Mosaic 0.15.3 beta"; color: #8a90a8; font-size: 12px; min-width: 0px; }
+                        }
+                    }
+                }
             }
         }
         VerticalLayout {
-            padding: 22px; spacing: 16px;
-            HorizontalLayout {
-                height: 40px; spacing: 10px;
-                Label { text: root.heading; font-size: 24px; font-weight: 700; horizontal-stretch: 1; }
-                Rectangle { width: 9px; Rectangle { y: (parent.height - 9px) / 2; height: 9px; background: Shell.tint; border-radius: 5px; } }
-                Label { text: Shell.status; color: Shell.tint; font-size: 14px; font-weight: 600; }
+            padding: root.width < 1080px ? 24px : 32px; padding-top: 28px; padding-bottom: 28px; spacing: 14px;
+            if Shell.page != "home": HorizontalLayout {
+                height: 36px; spacing: 12px;
+                Label { horizontal-stretch: 1; text: root.heading; font-size: 24px; font-weight: 650; }
+                if Shell.page == "nodes": NodesActions {}
             }
             Rectangle {
                 vertical-stretch: 1;
-                if Shell.page == "home": Home { x: 0px; y: 0px; width: 100%; height: 100%; }
-                if Shell.page == "nodes": Nodes { x: 0px; y: 0px; width: 100%; height: 100%; }
+                if Shell.page == "home": scroll := ScrollView {
+                    x: 0px; y: 0px; width: 100%; height: 100%;
+                    content-width: self.visible-width; content-height: home.body-height;
+                    home := Home { chart-peak: Shell.peak; mode-hint: Shell.mode-hint; x: 0px; y: 0px; width: scroll.visible-width; height: self.body-height; }
+                }
+                if Shell.page == "nodes": Nodes { actions-in-header: true; x: 0px; y: 0px; width: 100%; height: 100%; }
                 if Shell.page == "settings": SettingsPage { x: 0px; y: 0px; width: 100%; height: 100%; }
                 if Shell.page == "rules": Rules { x: 0px; y: 0px; width: 100%; height: 100%; }
                 if Shell.page == "check": SiteCheck { x: 0px; y: 0px; width: 100%; height: 100%; }
@@ -112,6 +126,8 @@ export component Dashboard inherits Window {
             }
         }
     }
+    if NodesState.picking: NodeSheet {}
+    if TrafficState.open: RuleDialog {}
     if Shell.confirm-quit: Rectangle {
         background: #050611c9;
         TouchArea { clicked => { Shell.confirm-quit = false; } }

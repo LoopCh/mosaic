@@ -1,0 +1,88 @@
+import { Shell } from "common.slint";
+
+export component Clickable inherits Rectangle {
+    in property <bool> enabled: !Shell.busy;
+    out property <bool> hovered: self.enabled && tap.has-hover;
+    out property <bool> pressed: tap.pressed;
+    callback activated();
+    accessible-role: button;
+    accessible-action-default => { if root.enabled { root.activated(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    tap := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+    if keys.has-focus: Rectangle {
+        x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
+        border-radius: root.border-radius + 3px;
+        border-width: 2px; border-color: #38bdf8;
+    }
+}
+
+export component HeroButton inherits Clickable {
+    in property <string> caption;
+    in property <bool> primary;
+    in property <bool> big;
+    accessible-label: caption;
+    width: label.preferred-width + (big ? 70px : 30px);
+    height: label.preferred-height + (big ? 24px : 18px);
+    opacity: self.enabled ? 1 : 0.45;
+    border-radius: big ? self.height / 2 : 10px;
+    border-width: 1px;
+    border-color: primary ? transparent : self.hovered ? #ffffff38 : #ffffff1f;
+    background: primary ? @linear-gradient(135deg, self.hovered ? #8663ff : #7c5cff, self.hovered ? #6274ff : #5b6bff) : transparent;
+    label := Text {
+        text: root.caption;
+        color: root.primary ? white : #e8eaf4;
+        font-weight: root.primary ? 600 : 400;
+        font-size: root.big ? 15px : 14px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+export component Mosaic inherits Clickable {
+    // Inverse of MOSAIC_ORDER and the rounded buildMosaic offsets from app.js.
+    private property <[int]> order: [2,8,12,6,10,0,4,14,15,5,1,11,7,13,9,3];
+    private property <[float]> sx: [-3.2,2.4,0.6,-0.5,-2.3,3.2,2.5,0,0.2,0.2,-4.8,0.9,1.1,-1,3.5,-1.6];
+    private property <[float]> sy: [-4.7,-4.3,-1.4,-1.6,4.4,0.4,0.7,0.7,0.7,0.7,-1.2,4.2,3.1,-3,2.5,1.7];
+    private property <[int]> sr: [-6,-2,-5,10,3,10,5,-9,8,-11,-5,6,3,-9,-10,-7];
+    private property <[color]> palette: [#7c5cff,#38bdf8,#34d399,#f472b6];
+    accessible-label: Shell.connected ? (Shell.ru ? "Отключить" : "Disconnect") : (Shell.ru ? "Подключить" : "Connect");
+    activated => { Shell.connect-button(); }
+    width: 184px; height: 184px;
+    border-radius: 34px; border-width: 1px; border-color: #ffffff12;
+    background: @linear-gradient(160deg, #141826, #0c0f17);
+
+    for rank[i] in root.order: Rectangle {
+        property <int> tile-row: floor(i / 4);
+        property <int> tile-col: mod(i, 4);
+        property <bool> lit: Shell.connecting ? rank < max(1, Shell.lit) : Shell.connected;
+        property <bool> faltering: Shell.degraded && mod(i, 3) == 2;
+        property <color> shade: Shell.degraded ? #fbbf24 : root.palette[2 * floor(tile-row / 2) + floor(tile-col / 2)];
+        property <float> wave: Shell.shown && Shell.connecting && !lit
+            ? (1 - cos(360deg * (mod(animation-tick(), 1400ms) / 1400ms) - (tile-row + tile-col) * 28deg)) / 2 : 0;
+        property <float> offset: Shell.blocked ? 0 : faltering ? 0.5 : lit ? 0 : 1 - wave * 0.6;
+        x: 17px + tile-col * 39.5px + root.sx[i] * offset * 1px;
+        y: 17px + tile-row * 39.5px + (faltering ? 3px : root.sy[i] * offset * 1px);
+        width: 31.5px; height: 31.5px; border-radius: 9px;
+        transform-rotation: root.sr[i] * offset * 1deg;
+        transform-scale: Shell.blocked || faltering ? 0.9 : lit ? 1 : 0.84 + wave * 0.06;
+        opacity: faltering ? 0.35 : lit || Shell.blocked ? 1 : 0.8;
+        background: Shell.blocked ? #f8717152 : lit ? shade : #313850.mix(#232838, wave);
+        drop-shadow-color: lit ? shade.with-alpha(0.55) : transparent;
+        drop-shadow-blur: 14px;
+        animate x, y, transform-rotation, transform-scale { duration: 550ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1.15); }
+        animate background, opacity { duration: 450ms; }
+    }
+}

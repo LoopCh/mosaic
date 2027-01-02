@@ -2,6 +2,15 @@
 
 Newest first. Versions before 0.5 cover Windows only.
 
+## 0.15.3 — Slint desktop beta
+
+- Restore the desktop sidebar, home layout, server and subscription list,
+  manual proxy form and a two-minute traffic chart with a shared scale.
+- Create routing drafts from a connection, a group or a selection. Review
+  the matcher, values, destination and priority before saving the rules.
+- Preview a connection's route against the draft, group and sort traffic,
+  and add country, ad blocking and default routing presets.
+
 ## 0.15.2 — Slint desktop beta
 
 - Remove Smart Connect from Slint. An unavailable server no longer triggers

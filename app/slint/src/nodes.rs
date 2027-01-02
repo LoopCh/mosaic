@@ -2,7 +2,7 @@ use crate::{Bridge, Dashboard, NodesState, ServerRow, Shell, SubscriptionRow};
 use mosaic_core::{
     controller::Snapshot,
     model::{EngineChoice, EngineKind, Node, Security},
-    util::fmt_utc,
+    util::{fmt_utc, now_ms},
 };
 use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -117,12 +117,17 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
             return;
         }
         // A refresh may have removed the target while confirmation was open.
-        let Some(row) = state.get_servers().iter().find(|row| row.id == id) else {
+        let visible = if action == "pick" {
+            state.get_choices()
+        } else {
+            state.get_servers()
+        };
+        let Some(row) = visible.iter().find(|row| !row.header && row.id == id) else {
             return;
         };
         let id = id.as_str();
         match action.as_str() {
-            "select" if !row.active && !row.effective.is_empty() => {
+            "select" | "pick" if !row.active && !row.effective.is_empty() => {
                 commands.send("select_node", json!({ "id": id }));
             }
             "test" => commands.send("test_latency", json!({ "ids": [id] })),
@@ -142,18 +147,95 @@ pub fn bind(ui: &Dashboard, bridge: &Bridge) {
         }
     });
 
+    state.on_is_subscription(|value| is_subscription(value.trim()));
+    let commands = bridge.clone();
+    state.on_add_proxy(move |kind, address, port, user, password, name| {
+        let address = address
+            .trim()
+            .split_once("://")
+            .map_or(address.trim(), |(_, v)| v);
+        let Some(address) = host(address.split('/').next().unwrap_or_default()) else {
+            return false;
+        };
+        let Ok(port) = port.trim().parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+        let address = if address.contains(':') {
+            format!("[{address}]")
+        } else {
+            address.to_owned()
+        };
+        let encode = |s: &str| {
+            url::form_urlencoded::byte_serialize(s.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let mut link = format!("{}://", kind.to_ascii_lowercase());
+        if !user.is_empty() {
+            link.push_str(&encode(&user));
+            if !password.is_empty() {
+                link.push(':');
+                link.push_str(&encode(&password));
+            }
+            link.push('@');
+        }
+        link.push_str(&format!("{address}:{port}"));
+        if !name.trim().is_empty() {
+            link.push('#');
+            link.push_str(&encode(name.trim()));
+        }
+        commands.request("import_text", json!({"text": link}), import_done);
+        true
+    });
     let commands = bridge.clone();
     state.on_submit(move |action, value| {
         let text = value.trim();
         match action.as_str() {
-            "import" if !text.is_empty() => commands.send("import_text", json!({ "text": text })),
-            "add" if !text.is_empty() => commands.send("add_subscription", json!({ "url": text })),
+            "import" if is_subscription(text) => {
+                commands.request("add_subscription", json!({ "url": text }), import_done)
+            }
+            "import" if !text.is_empty() => {
+                commands.request("import_text", json!({ "text": text }), import_done)
+            }
             "update" => commands.send("update_subscription", json!({ "url": value.as_str() })),
             "delete" => commands.send("remove_subscription", json!({ "url": value.as_str() })),
             "update-all" => commands.send("update_subscriptions", json!({})),
             _ => {}
         }
     });
+}
+
+fn import_done(ui: &Dashboard, result: serde_json::Value) {
+    if ["added", "updated"]
+        .iter()
+        .any(|key| result[*key].as_u64().unwrap_or(0) > 0)
+    {
+        ui.global::<NodesState>().set_importing(false);
+    }
+}
+
+// A bare HTTP(S) host with an explicit port is a proxy, even at the default port.
+fn is_subscription(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        || text.contains(char::is_whitespace)
+    {
+        return false;
+    }
+    let address = rest
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    address.contains(['/', '?'])
+        || !address
+            .rsplit_once(':')
+            .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // Keep credentials in the Rust callback, never in the form or list model.
@@ -292,40 +374,73 @@ fn replace<T: Clone + PartialEq + 'static>(
     }
 }
 
+// Compare digit runs by magnitude, including numbers too long to parse as u64.
+fn name_key(name: &str) -> String {
+    let mut key = String::new();
+    let mut rest = name;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        key.push_str(&rest[..start].to_lowercase());
+        rest = &rest[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let digits = rest[..end].trim_start_matches('0');
+        key.push_str(&format!("0{:020}{digits}", digits.len()));
+        rest = &rest[end..];
+    }
+    key.push_str(&rest.to_lowercase());
+    key
+}
+
+// A single virtual list keeps large subscriptions cheap, including during search.
 fn filter(ui: &Dashboard, rows: &[ServerRow], query: &str) {
     let state = ui.global::<NodesState>();
     let query = query.trim().to_lowercase();
-    let (query, country_filter) = match flag(&query) {
-        Some((emoji, code)) => (query.replace(emoji, " "), Some(code)),
-        None => (query, None),
-    };
-    let query = query.trim();
-    let visible = rows
-        .iter()
-        .filter(|row| {
-            if country_filter
-                .as_deref()
-                .is_some_and(|code| row.code != code)
-            {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            let fields = format!(
-                "{} {} {} {} {} {}",
-                row.name,
-                row.summary,
-                row.engine,
-                row.effective,
-                row.code,
-                if row.engine == "auto" { "авто" } else { "" }
+    let subs = state.get_subscriptions();
+    let mut groups = vec![Vec::new(); subs.row_count() + 1];
+    let mut shown = 0;
+    for row in rows {
+        if query.is_empty()
+            || format!(
+                "{} {} {} {} {}",
+                row.name, row.summary, row.code, row.engine, row.effective
             )
-            .to_lowercase();
-            query.split_whitespace().all(|term| fields.contains(term))
-        })
-        .cloned()
-        .collect();
+            .to_lowercase()
+            .contains(&query)
+        {
+            groups[row.group as usize].push(row.clone());
+            shown += 1;
+        }
+    }
+    state.set_shown(shown);
+    let mut visible = Vec::new();
+    for (index, mut nodes) in groups.into_iter().enumerate() {
+        let sub = subs.row_data(index);
+        if nodes.is_empty() && (sub.is_none() || !query.is_empty()) {
+            continue;
+        }
+        if subs.row_count() > 0 {
+            let id = sub.map_or_else(|| "manual".into(), |s| s.token);
+            let open = !query.is_empty() || !state.get_collapsed().iter().any(|key| key == id);
+            visible.push(ServerRow {
+                header: true,
+                id,
+                group: index as i32,
+                open,
+                count: nodes.len() as i32,
+                ..Default::default()
+            });
+            if !open {
+                continue;
+            }
+        }
+        match state.get_sort_index() {
+            1 => nodes.sort_by_key(|r| (r.failed, r.latency < 0, r.latency)),
+            2 => nodes.sort_by_cached_key(|r| name_key(&r.name)),
+            _ => {}
+        }
+        visible.append(&mut nodes);
+    }
     replace(state.get_servers(), visible, |model| {
         state.set_servers(model)
     });
@@ -372,31 +487,78 @@ fn flag(name: &str) -> Option<(&str, String)> {
     None
 }
 
+pub(crate) fn avatar(name: &str) -> String {
+    flag(name)
+        .map(|(emoji, _)| emoji.to_string())
+        .unwrap_or_else(|| {
+            name.trim()
+                .chars()
+                .next()
+                .unwrap_or('M')
+                .to_uppercase()
+                .collect()
+        })
+}
+
 pub(crate) fn country(name: &str) -> String {
     flag(display_name(name, ""))
         .map(|(_, code)| code)
         .unwrap_or_default()
 }
 
+fn bytes(n: u64, ru: bool) -> String {
+    let units = if ru {
+        ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+    } else {
+        ["B", "KB", "MB", "GB", "TB"]
+    };
+    let mut value = n as f64;
+    let mut i = 0;
+    while value >= 1024. && i < units.len() - 1 {
+        value /= 1024.;
+        i += 1;
+    }
+    let precision = if i == 0 || value >= 100. {
+        0
+    } else if value >= 10. {
+        1
+    } else {
+        2
+    };
+    format!("{value:.precision$} {}", units[i])
+}
+
 pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     let state = ui.global::<NodesState>();
+    let ru = ui.global::<Shell>().get_ru();
     state.set_total(snap.nodes.len() as i32);
-    let mut counts = HashMap::new();
+    let groups: HashMap<_, _> = snap
+        .subscriptions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.url.as_str(), i))
+        .collect();
     let mut rows = Vec::with_capacity(snap.nodes.len());
     for view in &snap.nodes {
         let node = &view.node;
-        if let Some(source) = node.source.as_deref() {
-            *counts.entry(source).or_insert(0) += 1;
-        }
+        let connection = view.latency.as_ref().and_then(|l| l.ms);
         let latency = view.latency.as_ref().and_then(|l| l.rtt.or(l.ms));
-        let name = display_name(&node.name, "");
-        let (emoji, code) = flag(name).unwrap_or_default();
-        let title = name.replacen(emoji, "", 1);
+        let name = display_name(&node.name, &view.summary);
+        let summary = host(&node.server).map_or_else(
+            || view.summary.clone(),
+            |h| format!("{} · {h}:{}", view.summary, node.port),
+        );
         rows.push(ServerRow {
             id: node.id.as_str().into(),
-            name: display_name(&title, &view.summary).into(),
-            code: code.into(),
-            summary: view.summary.as_str().into(),
+            name: name.into(),
+            code: country(name).into(),
+            group: node
+                .source
+                .as_deref()
+                .and_then(|s| groups.get(s))
+                .copied()
+                .unwrap_or(snap.subscriptions.len()) as i32,
+            summary: summary.into(),
             active: snap.selected.as_ref() == Some(&node.id),
             engine: match node.engine {
                 EngineChoice::Auto => "auto",
@@ -413,17 +575,11 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
             singbox: view.supported.contains(&EngineKind::Singbox),
             latency: latency.map_or(-1, |ms| ms.min(i32::MAX as u32) as i32),
             rtt: view.latency.as_ref().is_some_and(|l| l.rtt.is_some()),
-            failed: view.latency.is_some() && latency.is_none(),
+            failed: view.latency.is_some() && connection.is_none(),
+            connection: connection.map_or(-1, |ms| ms.min(i32::MAX as u32) as i32),
+            ..Default::default()
         });
     }
-    filter(ui, &rows, &state.get_query());
-    let weak = ui.as_weak();
-    state.on_search(move |query| {
-        if let Some(ui) = weak.upgrade() {
-            filter(&ui, &rows, &query);
-        }
-    });
-
     // Opaque, process-local identifiers survive list reordering. Never bind a
     // URL, the raw provider error, or a node's source/link to a display model.
     static KEYS: OnceLock<RandomState> = OnceLock::new();
@@ -433,14 +589,54 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     for sub in &snap.subscriptions {
         let token = format!("{:016x}", keys.hash_one(&sub.url));
         let label = display_name(&sub.name, "•••");
+        let used = sub
+            .upload
+            .unwrap_or(0)
+            .saturating_add(sub.download.unwrap_or(0));
+        let total = sub.total.unwrap_or(0);
+        let expiry = sub.expire.unwrap_or(0).min(253402300799) * 1000;
+        let days = expiry.saturating_sub(now_ms()).div_ceil(86_400_000) as i32;
+        let date = fmt_utc(expiry);
+        let updated = fmt_utc(sub.updated_ms);
         subscriptions.push(SubscriptionRow {
             token: token.as_str().into(),
-            name: format!("{label}  ·  {}", &token[..6]).into(),
-            count: counts.get(sub.url.as_str()).copied().unwrap_or_default(),
-            updated: if sub.updated_ms == 0 {
-                Default::default()
+            name: if label == "•••" {
+                format!("{label} · {}", &token[..6]).into()
             } else {
-                format!("{} UTC", fmt_utc(sub.updated_ms)[..16].replace('T', " ")).into()
+                label.into()
+            },
+            updated: if sub.updated_ms == 0 {
+                "—".into()
+            } else if ru {
+                format!(
+                    "{}.{}, {} UTC",
+                    &updated[8..10],
+                    &updated[5..7],
+                    &updated[11..16]
+                )
+                .into()
+            } else {
+                format!("{} UTC", updated[5..16].replace('T', " ")).into()
+            },
+            expiry: if expiry == 0 {
+                Default::default()
+            } else if ru {
+                format!("{}.{}.{}", &date[8..10], &date[5..7], &date[..4]).into()
+            } else {
+                date[..10].into()
+            },
+            days,
+            used: if used > 0 || total > 0 {
+                bytes(used, ru).into()
+            } else {
+                Default::default()
+            },
+            quota: bytes(total, ru).into(),
+            left: bytes(total.saturating_sub(used), ru).into(),
+            percent: if total == 0 {
+                -1
+            } else {
+                (100. * used as f64 / total as f64).round().min(100.) as i32
             },
             warning: sub.last_error.is_some(),
         });
@@ -449,11 +645,51 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
     replace(state.get_subscriptions(), subscriptions, |model| {
         state.set_subscriptions(model)
     });
+    filter(ui, &rows, &state.get_query());
+    let rows = std::rc::Rc::new(rows);
+    let choices = rows.clone();
+    let weak = ui.as_weak();
+    state.on_find(move |query| {
+        let Some(ui) = weak.upgrade() else { return };
+        let query = query.trim().to_lowercase();
+        let mut matches: Vec<_> = choices
+            .iter()
+            .filter(|row| {
+                query.is_empty()
+                    || row.name.to_lowercase().contains(&query)
+                    || row.summary.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        matches.sort_by_key(|row| (row.failed, row.latency < 0, row.latency));
+        ui.global::<NodesState>()
+            .set_choices(ModelRc::new(VecModel::from(matches)));
+    });
+    if state.get_picking() {
+        state.invoke_find(state.get_pick_query());
+    } else {
+        state.set_choices(Default::default());
+    }
+    let weak = ui.as_weak();
+    state.on_search(move |query| {
+        if let Some(ui) = weak.upgrade() {
+            filter(&ui, &rows, &query);
+        }
+    });
     let weak = ui.as_weak();
     state.on_subscription_action(move |action, token| {
         let Some(ui) = weak.upgrade() else { return };
         let state = ui.global::<NodesState>();
-        if action == "update-all" && !urls.is_empty() {
+        if action == "toggle" {
+            let mut keys: Vec<_> = state.get_collapsed().iter().collect();
+            if let Some(i) = keys.iter().position(|key| *key == token) {
+                keys.remove(i);
+            } else {
+                keys.push(token);
+            }
+            state.set_collapsed(ModelRc::new(VecModel::from(keys)));
+            state.invoke_search(state.get_query());
+        } else if action == "update-all" && !urls.is_empty() {
             state.invoke_submit(action, Default::default());
         } else if matches!(action.as_str(), "update" | "delete") {
             if let Some(url) = urls.get(token.as_str()) {
@@ -467,6 +703,22 @@ pub fn refresh(ui: &Dashboard, snap: &Snapshot) {
 mod tests {
     use super::*;
     use mosaic_core::model::{Protocol, Transport};
+
+    #[test]
+    fn subscriptions_and_proxies_share_the_import_field() {
+        assert!(is_subscription("https://provider.example:443/sub?key=1"));
+        assert!(is_subscription("https://provider.example"));
+        assert!(!is_subscription("https://proxy.example:443/#Proxy"));
+        assert!(!is_subscription("http://user:pass@[::1]:8080"));
+        assert!(!is_subscription("https://a.example\nhttps://b.example"));
+        assert!(!is_subscription("socks5://proxy.example:1080"));
+    }
+
+    #[test]
+    fn server_names_sort_numerically() {
+        assert!(name_key("Сервер 2") < name_key("сервер 10"));
+        assert_eq!(name_key("DE 002"), name_key("de 2"));
+    }
 
     #[test]
     fn country_uses_only_explicit_flags_in_visible_names() {

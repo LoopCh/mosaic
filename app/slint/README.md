@@ -1,4 +1,10 @@
-# Mosaic Desktop 0.15.2 · Slint Beta
+# Mosaic Desktop 0.15.3 · Slint Beta
+
+**Соединения → + → Добавить в черновик → Сохранить.** Можно выбрать
+несколько строк или целую группу. Проверьте адреса и маршрут: по умолчанию
+для трафика через прокси предлагается «Напрямую». Условие «Домен» охватывает
+поддомены; для точного совпадения выберите «Хост». Нажмите на адрес в таблице,
+чтобы проверить маршрут по черновику. Изменения действуют после сохранения.
 
 В 0.15.2 сервер выбираете вы. Slint больше не ищет самый быстрый сервер
 в фоне и не заменяет недоступный узел другим. Автоподключение при запуске
@@ -6,7 +12,7 @@
 
 Нажмите на мозаику или на кнопку под ней,
 чтобы подключиться или отключиться. Справа можно выбрать сервер и режим.
-Два графика показывают скорость за последнюю минуту на главной странице.
+Общий график показывает скорость загрузки и отдачи за последние две минуты.
 При уходе с неё или сворачивании окна история графиков сбрасывается.
 Флаги берутся из названий серверов, без запросов к сервисам геолокации.
 
@@ -43,7 +49,9 @@
 
 ## System requirements and safety
 
-Slint 0.15.2 uses manual server selection. It ignores the shared Smart Connect
+In Connections, use + or a selection to add a draft rule. Review the
+destination and scope, then save in Rules. Click a host for a route preview.
+Slint uses manual server selection. It ignores the shared Smart Connect
 preference. Startup auto-connect and manual latency tests remain available.
 
 This beta uses the **real VPN core and the same profile directory as stable Mosaic**.

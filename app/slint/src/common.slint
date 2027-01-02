@@ -1,4 +1,16 @@
+export struct RouteRow { id: string, name: string, rules: string, status: string, down: bool }
 export global Shell {
+    in-out property <[RouteRow]> routes;
+    callback test-route(string);
+    in-out property <bool> partial;
+    in-out property <string> peak;
+    in-out property <string> mode-hint;
+    in-out property <string> kill;
+    in-out property <string> listen;
+    in-out property <string> uptime;
+    in-out property <string> ping;
+    in-out property <string> engine;
+
     in-out property <bool> ru: true;
     in-out property <bool> busy;
     in-out property <bool> quitting;
@@ -21,7 +33,8 @@ export global Shell {
     in-out property <string> download-rate;
     in-out property <image> traffic;
     in-out property <image> sent;
-    in-out property <string> country;
+    in-out property <string> avatar;
+    in-out property <bool> dns-protected;
     in-out property <string> protocol;
     in-out property <bool> connecting;
     in-out property <bool> shown;
@@ -46,7 +59,7 @@ export global Shell {
 }
 
 export component Label inherits Text {
-    color: #eeeef7;
+    color: #e8eaf4;
     font-size: 15px;
     vertical-alignment: center;
     overflow: elide;
@@ -68,25 +81,29 @@ export component Action inherits Rectangle {
     in property <bool> danger;
     in property <bool> nav;
     min-height: 32px;
-    border-radius: 11px;
+    border-radius: 10px;
     border-width: 1px;
-    border-color: focus.has-focus ? #b7aaff : selected ? #967eff52 : danger ? #ff85984a : nav ? transparent : #ffffff12;
-    background: touch.pressed ? #493782 : danger ? (touch.has-hover ? #582b40 : #351f32)
+    border-color: focus.has-focus ? #b7aaff : nav ? transparent : selected ? #967eff52 : danger ? #ff85984a : nav ? transparent : #ffffff12;
+    if root.nav && root.selected: Rectangle {
+        background: @linear-gradient(90deg, #7c5cff38, #7c5cff0a); border-radius: 10px;
+        Rectangle { x: 0px; width: 2px; background: #7c5cff; }
+    }
+    background: nav && selected ? transparent : touch.pressed ? #493782 : danger ? (touch.has-hover ? #582b40 : #351f32)
         : primary ? (touch.has-hover ? #896dff : #704ff0)
-        : selected ? #302658 : touch.has-hover ? #292d43 : nav ? transparent : #202437;
+        : selected ? #302658 : touch.has-hover ? #1c2130 : nav ? transparent : #161a26;
     animate background { duration: 115ms; }
-    property <color> ink: danger ? #ff96a7 : selected && !primary ? #c5b6ff : nav && !touch.has-hover ? #acb4ca : #f4f3ff;
+    property <color> ink: nav && selected ? #e8eaf4 : danger ? #ff96a7 : selected && !primary ? #c5b6ff : nav && !touch.has-hover ? #8a90a8 : #f4f3ff;
     HorizontalLayout {
-        padding-left: root.nav ? 14px : 4px; padding-right: 4px;
+        padding-left: root.nav ? 12px : 4px; padding-right: 4px;
         spacing: root.nav ? 12px : 6px;
         alignment: root.nav ? start : center;
         if root.glyph.width > 0: Image {
-            source: root.glyph; colorize: root.ink; width: root.nav ? 19px : 17px;
+            source: root.glyph; colorize: root.ink; width: root.nav ? 18px : 17px;
             image-fit: contain;
         }
         if root.caption != "": Label {
             text: root.caption; color: root.ink; min-width: 0px;
-            font-size: root.compact ? 13px : 14px; font-weight: root.nav && !root.selected ? 500 : 600;
+            font-size: root.compact ? 13px : 14px; font-weight: root.nav ? 400 : 600;
         }
     }
     focus := FocusScope { enabled: root.enabled;
@@ -125,8 +142,8 @@ export component Toggle inherits Rectangle {
 }
 
 export component Panel inherits Rectangle {
-    background: #151826;
-    border-radius: 18px;
+    background: #11141e;
+    border-radius: 16px;
     border-width: 1px;
-    border-color: #292e42;
+    border-color: #ffffff12;
 }

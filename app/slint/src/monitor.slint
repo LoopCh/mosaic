@@ -54,11 +54,6 @@ export global MonitorState {
     callback export-report();
     callback toggle-verbose();
 
-    in-out property <string> query;
-    in-out property <bool> active-only;
-    in-out property <int> sort;
-    in-out property <int> active;
-    in-out property <[MonitorRow]> connections;
 }
 
 component Hint inherits Label {
@@ -415,53 +410,6 @@ export component Logs inherits Rectangle {
                 Hint {
                     horizontal-stretch: 1; horizontal-alignment: right;
                     text: Shell.ru ? "Новые сверху · UTC" : "Newest first · UTC";
-                }
-            }
-        }
-    }
-}
-
-export component Connections inherits Rectangle {
-    VerticalLayout {
-        spacing: 14px;
-        Panel {
-            height: 72px;
-            HorizontalLayout {
-                padding: 16px; spacing: 12px;
-                Search {
-                    query <=> MonitorState.query;
-                    hint: Shell.ru ? "Адрес, приложение, правило" : "Host, application, rule";
-                }
-                ComboBox {
-                    accessible-label: Shell.ru ? "Сортировка" : "Sort by";
-                    width: 170px; current-index <=> MonitorState.sort;
-                    model: Shell.ru ? ["Новые сверху", "По загрузке", "По отдаче", "По адресу"]
-                        : ["Newest first", "Download", "Upload", "Host"];
-                }
-            }
-        }
-        Journal {
-            traffic: true; rows: MonitorState.connections;
-            empty: Shell.ru ? "Нет соединений" : "No connections";
-            hint: MonitorState.query != "" || MonitorState.active-only
-                ? (Shell.ru ? "Попробуйте изменить фильтры." : "Try changing the filters.")
-                : (Shell.ru ? "Здесь появятся адреса, маршруты и объём трафика." : "Hosts, routes and traffic totals will appear here.");
-            HorizontalLayout {
-                spacing: 12px; cross-axis-alignment: center;
-                Heading { text: Shell.ru ? "Трафик" : "Traffic"; }
-                Badge {
-                    tone: MonitorState.active > 0 ? 1 : 0;
-                    caption: (Shell.ru ? "Активно: " : "Active: ") + MonitorState.active;
-                }
-                Hint {
-                    horizontal-stretch: 1;
-                    text: (Shell.ru ? "Показано: " : "Shown: ") + MonitorState.connections.length;
-                }
-                active-title := Label { font-size: 14px; text: Shell.ru ? "Только активные" : "Active only"; }
-                Toggle {
-                    accessible-label: active-title.text;
-                    checked: MonitorState.active-only; enabled: true;
-                    toggled => { MonitorState.active-only = !MonitorState.active-only; }
                 }
             }
         }

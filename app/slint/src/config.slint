@@ -12,6 +12,7 @@ export struct ConfigOption {
 }
 
 export global ConfigState {
+    in-out property <int> jump: -1;
     in-out property <[ConfigRule]> rules;
     in-out property <[string]> target-ids;
     in-out property <[string]> targets;
@@ -33,6 +34,7 @@ export global ConfigState {
     in-out property <bool> settings-dirty;
     in-out property <string> problem;
     callback edit-list(int, int);
+    callback preset(string);
     callback reset-rules();
     callback save-rules();
     callback preview();
@@ -103,7 +105,14 @@ component SwitchCell inherits Rectangle {
 }
 
 export component Rules inherits Rectangle {
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    property <bool> presets;
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        if ConfigState.jump >= 0 {
+            list.content-y = max(0px, (ConfigState.jump + 1) * 58px - list.visible-height);
+            ConfigState.jump = -1;
+        }
+    }
     property <[string]> destinations: Shell.ru ? ConfigState.targets-ru : ConfigState.targets;
     property <[string]> kinds: Shell.ru
         ? ["Домен", "Суффикс", "Подстрока", "IP / CIDR", "Порт", "GeoIP", "GeoSite", "Процесс"]
@@ -149,6 +158,10 @@ export component Rules inherits Rectangle {
             Hint {
                 text: Shell.ru ? "Первое совпадение сверху. Значения — через запятую."
                                : "First match wins. Separate values with commas.";
+            }
+            SmallAction {
+                width: 110px; caption: Shell.ru ? "Шаблоны" : "Presets"; selected: root.presets;
+                activated => { root.presets = !root.presets; }
             }
             SmallAction {
                 width: 102px; selected: !ConfigState.show-profile;
@@ -233,6 +246,14 @@ export component Rules inherits Rectangle {
                     }
                 }
             }
+        }
+        if root.presets: HorizontalLayout {
+            spacing: 8px; height: 36px;
+            country := Input { width: 100px; placeholder-text: "RU, GB…"; }
+            SmallAction { caption: Shell.ru ? "Страна напрямую" : "Direct country"; enabled: country.text.character-count == 2 && !Shell.busy;
+                activated => { ConfigState.preset(country.text); } }
+            SmallAction { caption: Shell.ru ? "Блок рекламы" : "Block ads"; activated => { ConfigState.preset("ads"); } }
+            SmallAction { danger: true; caption: Shell.ru ? "По умолчанию" : "Reset defaults"; activated => { ConfigState.preset("reset"); } }
         }
         if ConfigState.show-profile: Panel {
             height: 172px;
